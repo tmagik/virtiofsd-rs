@@ -123,7 +123,7 @@ struct StatResult {
     mnt_id: u64,
 }
 
-fn stat(f: &File) -> io::Result<StatResult> {
+fn stat64(f: &File) -> io::Result<StatResult> {
     let mut st = MaybeUninit::<libc::stat64>::zeroed();
 
     // Safe because this is a constant value and a valid C string.
@@ -356,6 +356,10 @@ impl PassthroughFs {
         vec![self.proc_self_fd.as_raw_fd()]
     }
 
+    fn stat(&self, f: &File) -> io::Result<StatResult> {
+        stat64(f)
+    }
+
     fn find_handle(&self, handle: Handle, inode: Inode) -> io::Result<Arc<HandleData>> {
         self.handles
             .read()
@@ -442,7 +446,7 @@ impl PassthroughFs {
 
         let mut attr_flags: u32 = 0;
 
-        let st = stat(&f)?;
+        let st = self.stat(&f)?;
 
         if st.st.st_mode & libc::S_IFDIR != 0
             && self.announce_submounts.load(Ordering::Relaxed)
@@ -548,7 +552,7 @@ impl PassthroughFs {
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
 
-        let st = stat(&data.file)?;
+        let st = self.stat(&data.file)?;
 
         Ok((st.st, self.cfg.attr_timeout))
     }
@@ -634,7 +638,7 @@ impl FileSystem for PassthroughFs {
         // Safe because we just opened this fd above.
         let f = unsafe { File::from_raw_fd(fd) };
 
-        let st = stat(&f)?;
+        let st = self.stat(&f)?;
 
         // Safe because this doesn't modify any memory and there is no need to check the return
         // value because this system call always succeeds. We need to clear the umask here because
@@ -1344,7 +1348,7 @@ impl FileSystem for PassthroughFs {
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
 
-        let st = stat(&data.file)?.st;
+        let st = self.stat(&data.file)?.st;
         let mode = mask as i32 & (libc::R_OK | libc::W_OK | libc::X_OK);
 
         if mode == libc::F_OK {
