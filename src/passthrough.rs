@@ -150,6 +150,77 @@ fn stat64(f: &File) -> io::Result<StatResult> {
     }
 }
 
+fn makedev(maj: libc::c_uint, min: libc::c_uint) -> libc::dev_t {
+    // Safe because there are no side effects
+    unsafe { libc::makedev(maj, min) }
+}
+
+fn statx(f: &File) -> io::Result<StatResult> {
+    let mut stx_ui = MaybeUninit::<libc::statx>::zeroed();
+
+    // Safe because this is a constant value and a valid C string.
+    let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+
+    // Safe because the kernel will only write data in `stx_ui` and we check the
+    // return value.
+    let res = unsafe {
+        libc::statx(
+            f.as_raw_fd(),
+            pathname.as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            stx_ui.as_mut_ptr(),
+        )
+    };
+    if res >= 0 {
+        // Contrary to stat(), the kernel only guarantees that fields
+        // represented by stx_ui.stx_mask are initialized.  That is one reason
+        // why this function returns a stat64 buffer instead of statx.
+        // In any case, assuming everything is initialized here is not
+        // dangerous, as long as we then take care to only return fields that
+        // are actually valid.
+        let stx = unsafe { stx_ui.assume_init() };
+
+        if stx.stx_mask & libc::STATX_BASIC_STATS == 0 {
+            return Err(enosys());
+        }
+
+        // Unfortunately, we cannot exhaustively initialize the stat64 struct,
+        // because it may contain padding and reserved fields (which, that
+        // depends on the architecture).  So we take a zeroed struct and set
+        // what we can.  (Zero in all fields is wrong, but safe.)
+
+        let mut st = unsafe { MaybeUninit::<libc::stat64>::zeroed().assume_init() };
+        st.st_dev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
+        st.st_ino = stx.stx_ino;
+        st.st_mode = stx.stx_mode as u32;
+        st.st_nlink = stx.stx_nlink as u64;
+        st.st_uid = stx.stx_uid;
+        st.st_gid = stx.stx_gid;
+        st.st_rdev = makedev(stx.stx_rdev_major, stx.stx_rdev_minor);
+        st.st_size = stx.stx_size as i64;
+        st.st_blksize = stx.stx_blksize as i64;
+        st.st_blocks = stx.stx_blocks as i64;
+        st.st_atime = stx.stx_atime.tv_sec;
+        st.st_atime_nsec = stx.stx_atime.tv_nsec as i64;
+        st.st_mtime = stx.stx_mtime.tv_sec;
+        st.st_mtime_nsec = stx.stx_mtime.tv_nsec as i64;
+        st.st_ctime = stx.stx_ctime.tv_sec;
+        st.st_ctime_nsec = stx.stx_ctime.tv_nsec as i64;
+
+        let mnt_id =
+            if stx.stx_mask & libc::STATX_MNT_ID != 0 {
+                stx.stx_mnt_id
+            } else {
+                0
+            };
+
+        Ok(StatResult { st, mnt_id })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// The caching policy that the file system should report to the FUSE client. By default the FUSE
 /// protocol uses close-to-open consistency. This means that any cached contents of the file are
 /// invalidated the next time that file is opened.
@@ -308,6 +379,9 @@ pub struct PassthroughFs {
     // enabled in the configuration)
     announce_submounts: AtomicBool,
 
+    // Whether the statx() system call is available.
+    use_statx: bool,
+
     cfg: Config,
 }
 
@@ -337,6 +411,15 @@ impl PassthroughFs {
         // Safe because we just opened this fd or it was provided by our caller.
         let proc_self_fd = unsafe { File::from_raw_fd(fd) };
 
+        // Check for statx() system call
+        let use_statx = match statx(&proc_self_fd) {
+            Ok(_) => true,
+            Err(err) => match err.raw_os_error() {
+                Some(libc::ENOSYS) => false,
+                _ => true,
+            },
+        };
+
         Ok(PassthroughFs {
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
@@ -348,6 +431,7 @@ impl PassthroughFs {
 
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
+            use_statx,
             cfg,
         })
     }
@@ -357,7 +441,11 @@ impl PassthroughFs {
     }
 
     fn stat(&self, f: &File) -> io::Result<StatResult> {
-        stat64(f)
+        if self.use_statx {
+            statx(f)
+        } else {
+            stat64(f)
+        }
     }
 
     fn find_handle(&self, handle: Handle, inode: Inode) -> io::Result<Arc<HandleData>> {
