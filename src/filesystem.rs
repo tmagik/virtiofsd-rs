@@ -1115,4 +1115,14 @@ pub trait FileSystem {
     fn notify_reply(&self) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
+
+    fn lookup_handle(
+        &self,
+        ctx: Context,
+        parent_inode: Self::Inode,
+        parent_handle: &fuse::FileHandle,
+        name: &CStr
+    ) -> io::Result<(Self::Inode, fuse::FileHandle)> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
 }

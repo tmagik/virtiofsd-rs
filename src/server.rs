@@ -130,6 +130,7 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
             x if x == Opcode::SetupMapping as u32 => self.setupmapping(in_header, r, w, vu_req),
             x if x == Opcode::RemoveMapping as u32 => self.removemapping(in_header, r, w, vu_req),
+            x if x == Opcode::LookupHandle as u32 => self.lookup_handle(in_header, r, w),
             _ => reply_error(
                 io::Error::from_raw_os_error(libc::ENOSYS),
                 in_header.unique,
@@ -1410,6 +1411,30 @@ impl<F: FileSystem + Sync> Server<F> {
                     ..Default::default()
                 };
 
+                reply_ok(Some(out), None, in_header.unique, w)
+            }
+            Err(e) => reply_error(e, in_header.unique, w),
+        }
+    }
+
+    fn lookup_handle(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        let parent_handle: FileHandle = r.read_obj().map_err(Error::DecodeMessage)?;
+
+        let namelen = (in_header.len as usize)
+            .checked_sub(size_of::<InHeader>() + size_of::<FileHandle>())
+            .ok_or(Error::InvalidHeaderLength)?;
+
+        let mut name_buf = vec![0u8; namelen];
+        r.read_exact(&mut name_buf).map_err(Error::DecodeMessage)?;
+
+        let name = bytes_to_cstr(name_buf.as_ref())?;
+
+        match self
+            .fs
+            .lookup_handle(Context::from(in_header), in_header.nodeid.into(), &parent_handle, &name)
+        {
+            Ok((nodeid, handle)) => {
+                let out = LookupHandleOut { nodeid: nodeid.into(), handle };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),

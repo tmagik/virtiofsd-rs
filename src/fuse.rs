@@ -550,6 +550,21 @@ pub struct FileLock {
 }
 unsafe impl ByteValued for FileLock {}
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FileHandle {
+    pub raw: [u8; 64],
+}
+unsafe impl ByteValued for FileHandle {}
+
+impl Default for FileHandle {
+    fn default() -> FileHandle {
+        FileHandle {
+            raw: [0u8; 64],
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Debug, Copy, Clone)]
 pub enum Opcode {
@@ -600,6 +615,7 @@ pub enum Opcode {
     CopyFileRange = 47,
     SetupMapping = 48,
     RemoveMapping = 49,
+    LookupHandle = 50,
 }
 
 #[repr(u32)]
@@ -1182,3 +1198,11 @@ pub struct RemovemappingOne {
 }
 
 unsafe impl ByteValued for RemovemappingOne {}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+pub struct LookupHandleOut {
+    pub nodeid: u64,
+    pub handle: FileHandle,
+}
+unsafe impl ByteValued for LookupHandleOut {}
