@@ -22,7 +22,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9b39be18770d11421cdb1b9947a45dd3f37e93092cbf377614828a319d5fee8"
 dependencies = [
  "hermit-abi",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "winapi",
 ]
 
@@ -67,7 +67,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20df693c700404f7e19d4d6fae6b15215d2913c27955d2b9d6f2c0f537511cd0"
 dependencies = [
  "bitflags",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -178,8 +178,12 @@ version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "322f4de77956e22ed0e5032c359a0f1273f1f7f0d79bfa3b8ffbc730d7fbcc5c"
 dependencies = [
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.86"
 
 [[package]]
 name = "libc"
@@ -209,7 +213,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05499f3756671c15885fee9034446956fff3f243d6077b91e5767df161f766b3"
 dependencies = [
  "hermit-abi",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -267,7 +271,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "552840b97013b1a26992c11eac34bdd778e464601a4c2054b5f0bff7c6761293"
 dependencies = [
  "fuchsia-cprng",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "rand_core 0.3.1",
  "rdrand",
  "winapi",
@@ -311,7 +315,7 @@ name = "seccomp"
 version = "0.1.0"
 source = "git+https://github.com/firecracker-microvm/firecracker?tag=v0.22.0#cc5387637c132e500b4857b80b5a239d8d732b77"
 dependencies = [
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -353,7 +357,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e4129646ca0ed8f45d09b929036bafad5377103edd06e50bf574b353d2b08d9"
 dependencies = [
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "winapi",
 ]
 
@@ -391,7 +395,7 @@ version = "0.1.0"
 source = "git+https://github.com/rust-vmm/vhost#6ccc681e7e1808e0d9d2536eb90ef203511ab359"
 dependencies = [
  "bitflags",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "vmm-sys-util",
 ]
 
@@ -401,7 +405,7 @@ version = "0.1.0"
 source = "git+https://github.com/rust-vmm/vhost-user-backend?rev=3c97ba5#3c97ba57a85e6d504c3513ce2037ba8505419408"
 dependencies = [
  "epoll",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "log",
  "vhost",
  "virtio-bindings",
@@ -424,7 +428,7 @@ dependencies = [
  "clap",
  "epoll",
  "futures",
- "libc",
+ "libc 0.2.86",
  "log",
  "seccomp",
  "tempdir",
@@ -443,7 +447,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45b5b0a6f371f8147143b1adb95edddafc9cb9e40adaf94edb6f93a1d04b0330"
 dependencies = [
  "arc-swap",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "winapi",
 ]
 
@@ -453,7 +457,7 @@ version = "0.1.0"
 source = "git+https://github.com/rust-vmm/vm-virtio#7b5fd44d802408212d746eaa3e41ad2f22477a7a"
 dependencies = [
  "byteorder",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
  "log",
  "vm-memory",
  "vmm-sys-util",
@@ -466,7 +470,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1cdd1d72e262bbfb014de65ada24c1ac50e10a2e3b1e8ec052df188c2ee5dfa"
 dependencies = [
  "bitflags",
- "libc",
+ "libc 0.2.86 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
