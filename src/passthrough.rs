@@ -8,6 +8,7 @@ use crate::filesystem::{
     SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use crate::fuse;
+use crate::helpers::*;
 use crate::multikey::MultikeyBTreeMap;
 use crate::read_dir::ReadDir;
 use std::collections::btree_map;
@@ -468,7 +469,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)?;
 
         let pathname = CString::new(format!("{}", data.file.as_raw_fd()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            .into_io_result("Failed to create CPath")?;
 
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
