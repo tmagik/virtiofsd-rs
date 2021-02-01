@@ -9,6 +9,10 @@ use log::*;
 use seccomp::SeccompAction;
 use std::sync::{Arc, Mutex, RwLock};
 use std::{convert, error, fmt, io, process};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 
 use vhost::vhost_user::message::*;
 use vhost::vhost_user::{Listener, SlaveFsCacheReq};
@@ -350,6 +354,23 @@ fn main() {
                 .long("no-announce-submounts")
                 .help("Don't tell the guest which directories are mount points"),
         )
+        .arg(
+            Arg::with_name("handle-mapping")
+                .long("handle-mapping")
+                .help("For the purpose of persistent file handles, map a path in the shared \
+                       directory to a numeric ID presented to the guest (${id}:${path})")
+                .takes_value(true)
+                .number_of_values(1)
+                .multiple(true),
+        )
+        .arg(
+            Arg::with_name("handle-key-file")
+                .long("handle-key-file")
+                .help("File in which to store the key used to authenticate file handles handed to \
+                       the guest")
+                .takes_value(true)
+                .number_of_values(1),
+        )
         .get_matches();
 
     // Retrieve arguments
@@ -386,6 +407,65 @@ fn main() {
     };
     let announce_submounts: bool = !cmd_arguments.is_present("no-announce-submounts");
 
+    let mut handle_mappings = HashMap::<String, u32>::new();
+    if let Some(handle_mappings_iter) = cmd_arguments.values_of("handle-mapping") {
+        for mapping in handle_mappings_iter {
+            let mut mapping_s = mapping.splitn(2, ':');
+            let id_str = mapping_s.next().unwrap();
+            let path = mapping_s.next()
+                .expect(format!("Missing ':' in --handle-mapping argument '{}'", mapping).as_str());
+
+            let id = id_str.parse::<u32>()
+                .expect(format!("Invalid numeric ID '{}' (in --handle-mapping argument '{}')",
+                                id_str, mapping).as_str());
+
+            if let Some(other_id) = handle_mappings.insert(path.to_string(), id) {
+                panic!("Path '{}' is mapped twice (to guest mount IDs {} and {})",
+                       path, id, other_id);
+            }
+        }
+    }
+
+    let file_handle_key =
+        if let Some(hkf) = cmd_arguments.value_of("handle-key-file") {
+            match File::open(hkf) {
+                Ok(mut file) => {
+                    let mut key_vec = Vec::<u8>::new();
+                    file.read_to_end(&mut key_vec).unwrap();
+
+                    key_vec
+                },
+
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        let mut opts = OpenOptions::new();
+                        opts.create_new(true)
+                            .write(true)
+                            .mode(0o600);
+                        match opts.open(hkf) {
+                            Ok(mut file) => {
+                                let key = orion::auth::SecretKey::default();
+                                let key_slice = key.unprotected_as_bytes();
+                                file.write(key_slice).unwrap();
+
+                                key_slice.to_vec()
+                            },
+
+                            Err(err) =>
+                                panic!("Failed to create handle key file {}: {}",
+                                       hkf, err),
+                        }
+                    } else {
+                        panic!("Failed to open handle key file {}: {}",
+                               hkf, err);
+                    }
+                },
+            }
+        } else {
+            let key = orion::auth::SecretKey::default();
+            key.unprotected_as_bytes().to_vec()
+        };
+
     let listener = Listener::new(socket, true).unwrap();
 
     let mut sandbox = Sandbox::new(shared_dir.to_string(), sandbox_mode);
@@ -399,6 +479,8 @@ fn main() {
             xattr,
             proc_sfd_rawfd: sandbox.get_proc_self_fd(),
             announce_submounts,
+            map_paths_to_guest_mount_ids: handle_mappings,
+            file_handle_key,
             ..Default::default()
         },
     };
@@ -408,7 +490,11 @@ fn main() {
         enable_seccomp(seccomp_mode).unwrap();
     };
 
-    let fs = PassthroughFs::new(fs_cfg).unwrap();
+    let fs = match PassthroughFs::new(fs_cfg) {
+        Ok(fs) => fs,
+        Err(e) => panic!("{}", e.to_string()),
+    };
+
     let fs_backend = Arc::new(RwLock::new(
         VhostUserFsBackend::new(fs, thread_pool_size).unwrap(),
     ));

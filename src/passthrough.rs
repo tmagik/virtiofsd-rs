@@ -12,7 +12,8 @@ use crate::helpers::*;
 use crate::multikey::MultikeyBTreeMap;
 use crate::read_dir::ReadDir;
 use std::collections::btree_map;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::convert::TryFrom;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -216,6 +217,81 @@ fn statx(dir: &File, pathname: &CStr) -> io::Result<StatResult> {
     }
 }
 
+fn name_to_handle_at(dirfd: RawFd,
+                     pathname: &CStr,
+                     flags: libc::c_int,
+                     mount_id_to_guest_id: &HashMap<u32, u32>,
+                     auth_key: &orion::auth::SecretKey)
+    -> io::Result<fuse::FileHandle>
+{
+    let mut new_handle = fuse::FileHandle::with_handle_bytes_set();
+    let mut mnt_id: libc::c_int = 0;
+
+    let ret = {
+        // Cannot fail, we just created it as a valid object
+        let new_handle_fh = new_handle.to_fh_mut().unwrap();
+
+        // Should be safe, the file_handle in new_handle has the correct
+        // capacity set.
+        unsafe {
+            libc::name_to_handle_at(dirfd, pathname.as_ptr(), new_handle_fh,
+                                    &mut mnt_id, flags)
+        }
+    };
+
+    let mnt_id = u32::try_from(mnt_id)
+        .into_io_result("name_to_handle_at() returned invalid mount ID")?;
+
+    let guest_mnt_id = mount_id_to_guest_id.get(&mnt_id)
+        .into_io_result("Unknown host mount ID")?;
+
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        new_handle.set_mnt_id(*guest_mnt_id);
+        new_handle.update_signature(auth_key)?;
+        Ok(new_handle)
+    }
+}
+
+fn open_by_handle_at(guest_mnt_id: u32,
+                     handle: &fuse::FileHandle,
+                     flags: libc::c_int,
+                     guest_id_to_mount_id: &HashMap<u32, u32>,
+                     mount_id_files: &HashMap<u32, File>,
+                     auth_key: &orion::auth::SecretKey)
+    -> io::Result<File>
+{
+    handle.check_signature(auth_key)?;
+
+    let mnt_id = guest_id_to_mount_id.get(&guest_mnt_id)
+        .into_io_result("Unknown guest mount ID")?;
+
+    let mount_id_file = mount_id_files.get(mnt_id)
+        .into_io_result("No file open for this mount")?;
+
+    // For some reason, open_by_handle_at() expects a mutable pointer.
+    // Let's be safe about it.
+    let mut handle_mut = handle.clone();
+
+    let fh = handle_mut.to_fh_mut()
+        .into_io_result("Invalid file handle")?;
+
+    // Who knows whether this is safe, we are passing a mutable pointer
+    // to a variably-sized structure after all.  There is nothing we
+    // could do differently, though.
+    let fd = unsafe {
+        libc::open_by_handle_at(mount_id_file.as_raw_fd(), fh, flags)
+    };
+
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // Safe because the fd should be good
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
 fn openat(dirfd: RawFd, pathname: &CStr, flags: libc::c_int) -> io::Result<File> {
     // Safe because this doesn't modify any memory and we check the return value.
     let fd = unsafe {
@@ -339,6 +415,11 @@ pub struct Config {
     ///
     /// The default is `true`.
     pub announce_submounts: bool,
+
+    /// Mapping of paths in the shared directory to mount IDs presented to the guest
+    pub map_paths_to_guest_mount_ids: HashMap<String, u32>,
+
+    pub file_handle_key: Vec<u8>,
 }
 
 impl Default for Config {
@@ -352,6 +433,8 @@ impl Default for Config {
             xattr: false,
             proc_sfd_rawfd: None,
             announce_submounts: true,
+            map_paths_to_guest_mount_ids: HashMap::new(),
+            file_handle_key: Vec::new(),
         }
     }
 }
@@ -391,6 +474,18 @@ pub struct PassthroughFs {
     // Whether the statx() system call is available.
     use_statx: bool,
 
+    // Mapping of mount IDs (used in file handles) to files
+    // (to be used in open_by_handle_at())
+    mount_id_files: HashMap<u32, File>,
+
+    // Mapping of actual mount IDs to IDs told the guest
+    mount_id_to_guest_id: HashMap<u32, u32>,
+
+    // Mapping of mount IDs told the guest to actual mount IDs
+    guest_id_to_mount_id: HashMap<u32, u32>,
+
+    file_handle_key: Option<orion::auth::SecretKey>,
+
     cfg: Config,
 }
 
@@ -417,6 +512,62 @@ impl PassthroughFs {
             },
         };
 
+        if !use_statx && !cfg.map_paths_to_guest_mount_ids.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Other,
+                "statx() is not available, so file handles are not supported"));
+        }
+
+        let mut mount_id_to_guest_id = HashMap::new();
+        let mut guest_id_to_mount_id = HashMap::new();
+        let mut mount_id_files = HashMap::new();
+
+        for (path, guest_id) in &cfg.map_paths_to_guest_mount_ids {
+            let cpath = CString::new(path.as_str())
+                .into_io_result(format!("Failed to create CPath from '{}'", path).as_str())?;
+
+            let file =
+                match openat(proc_self_fd.as_raw_fd(), &cpath,
+                             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        let msg = format!("Failed to open {}: {}", path, err.to_string());
+                        return Err(io::Error::new(err.kind(), msg));
+                    }
+                };
+
+            let st = statx(&file, empty)?;
+
+            let mnt_id = u32::try_from(st.mnt_id)
+                .into_io_result("statx() returned invalid mount ID")?;
+
+            if let Some(other_id) = mount_id_to_guest_id.insert(mnt_id, *guest_id) {
+                let msg = format!("Two handle-mapping paths (guest IDs {} and {}) resolve to the \
+                                   same mount ID {}", guest_id, other_id, mnt_id);
+                return Err(io::Error::new(io::ErrorKind::Other, msg.as_str()));
+            }
+
+            if let Some(_) = guest_id_to_mount_id.insert(*guest_id, mnt_id) {
+                let msg = format!("Guest mount ID {} is used more than once", guest_id);
+                return Err(io::Error::new(io::ErrorKind::Other, msg.as_str()));
+            }
+
+            // Double-mapped mnt_id was caught above, so this should be
+            // .unwrap_none() once Rust has it
+            if let Some(_) = mount_id_files.insert(mnt_id, file) {
+                panic!("Mount ID {} mapped to two FDs", mnt_id);
+            }
+        }
+
+        let fhk_slice = cfg.file_handle_key.as_slice();
+        let fhk =
+            if fhk_slice.len() > 0 {
+                let key = orion::auth::SecretKey::from_slice(fhk_slice)
+                     .into_io_result("Invalid file handle authentication key")?;
+                Some(key)
+            } else {
+                None
+            };
+
         Ok(PassthroughFs {
             inodes: RwLock::new(MultikeyBTreeMap::new()),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
@@ -429,6 +580,13 @@ impl PassthroughFs {
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
             use_statx,
+
+            mount_id_files,
+            mount_id_to_guest_id,
+            guest_id_to_mount_id,
+
+            file_handle_key: fhk,
+
             cfg,
         })
     }
@@ -1678,5 +1836,55 @@ impl FileSystem for PassthroughFs {
         } else {
             Ok(res as usize)
         }
+    }
+
+    fn lookup_handle(
+        &self,
+        _ctx: Context,
+        parent_inode: Inode,
+        parent_handle: &fuse::FileHandle,
+        name: &CStr
+    ) -> io::Result<(Self::Inode, fuse::FileHandle)> {
+        let auth_key = match &self.file_handle_key {
+            Some(key) => key,
+            None => return Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        };
+
+        let parent_file =
+            if parent_inode != u64::MAX {
+                self.open_inode(parent_inode, libc::O_RDONLY)?
+            } else {
+                open_by_handle_at(parent_handle.mnt_id(), parent_handle,
+                                  libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                                  &self.guest_id_to_mount_id,
+                                  &self.mount_id_files,
+                                  auth_key)?
+            };
+
+        let handle = name_to_handle_at(parent_file.as_raw_fd(), name,
+                                       libc::AT_EMPTY_PATH,
+                                       &self.mount_id_to_guest_id,
+                                       auth_key)?;
+
+        let inode =
+            if parent_inode != u64::MAX && name.to_bytes().len() == 0 {
+                // If @name is empty (and parent_inode is valid), parent_inode
+                // is this inode.
+                parent_inode
+            } else {
+                let st = self.statat(&parent_file, name)?;
+                self.get_inode(
+                    || {
+                        if name.to_bytes().len() == 0 {
+                            parent_file.try_clone()
+                        } else {
+                            openat(parent_file.as_raw_fd(), name,
+                                   libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        }
+                    },
+                    &st)?
+            };
+
+        Ok((inode, handle))
     }
 }
