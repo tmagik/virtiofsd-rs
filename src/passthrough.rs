@@ -124,17 +124,14 @@ struct StatResult {
     mnt_id: u64,
 }
 
-fn stat64(f: &File) -> io::Result<StatResult> {
+fn stat64(dir: &File, pathname: &CStr) -> io::Result<StatResult> {
     let mut st = MaybeUninit::<libc::stat64>::zeroed();
-
-    // Safe because this is a constant value and a valid C string.
-    let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
 
     // Safe because the kernel will only write data in `st` and we check the return
     // value.
     let res = unsafe {
         libc::fstatat64(
-            f.as_raw_fd(),
+            dir.as_raw_fd(),
             pathname.as_ptr(),
             st.as_mut_ptr(),
             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
@@ -156,17 +153,14 @@ fn makedev(maj: libc::c_uint, min: libc::c_uint) -> libc::dev_t {
     unsafe { libc::makedev(maj, min) }
 }
 
-fn statx(f: &File) -> io::Result<StatResult> {
+fn statx(dir: &File, pathname: &CStr) -> io::Result<StatResult> {
     let mut stx_ui = MaybeUninit::<libc::statx>::zeroed();
-
-    // Safe because this is a constant value and a valid C string.
-    let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
 
     // Safe because the kernel will only write data in `stx_ui` and we check the
     // return value.
     let res = unsafe {
         libc::statx(
-            f.as_raw_fd(),
+            dir.as_raw_fd(),
             pathname.as_ptr(),
             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
             libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
@@ -412,8 +406,11 @@ impl PassthroughFs {
         // Safe because we just opened this fd or it was provided by our caller.
         let proc_self_fd = unsafe { File::from_raw_fd(fd) };
 
+        // Safe because this is a constant value and a valid C string.
+        let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+
         // Check for statx() system call
-        let use_statx = match statx(&proc_self_fd) {
+        let use_statx = match statx(&proc_self_fd, empty) {
             Ok(_) => true,
             Err(err) => match err.raw_os_error() {
                 Some(libc::ENOSYS) => false,
@@ -441,12 +438,19 @@ impl PassthroughFs {
         vec![self.proc_self_fd.as_raw_fd()]
     }
 
-    fn stat(&self, f: &File) -> io::Result<StatResult> {
+    fn statat(&self, dir: &File, pathname: &CStr) -> io::Result<StatResult> {
         if self.use_statx {
-            statx(f)
+            statx(dir, pathname)
         } else {
-            stat64(f)
+            stat64(dir, pathname)
         }
+    }
+
+    fn stat(&self, f: &File) -> io::Result<StatResult> {
+        // Safe because this is a constant value and a valid C string.
+        let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+
+        self.statat(f, pathname)
     }
 
     fn find_handle(&self, handle: Handle, inode: Inode) -> io::Result<Arc<HandleData>> {
