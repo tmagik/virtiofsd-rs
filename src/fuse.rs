@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::helpers::{self, IntoIoResult};
+
+use std::io;
 use std::mem;
 
 use bitflags::bitflags;
@@ -553,15 +556,105 @@ unsafe impl ByteValued for FileLock {}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct FileHandle {
-    pub raw: [u8; 64],
+    mount_id: u32,
+    handle_data: [u8; 52],
+    sig: [u8; 8],
 }
 unsafe impl ByteValued for FileHandle {}
+
+assert_eq_size!(FileHandle, [u8; 64]);
 
 impl Default for FileHandle {
     fn default() -> FileHandle {
         FileHandle {
-            raw: [0u8; 64],
+            mount_id: u32::to_le(0u32),
+            handle_data: [0u8; Self::HANDLE_SIZE],
+            sig: [0u8; 8],
         }
+    }
+}
+
+impl FileHandle {
+    const HANDLE_SIZE: usize = 52;
+
+    /// Create a FileHandle that has the handle_bytes field set correctly
+    pub fn with_handle_bytes_set() -> Self {
+        let mut fh = Self::default();
+
+        // .unwrap() is safe because .handle_bytes is zero at this point and so
+        // .to_fh_mut() will always return Some(x).
+        fh.to_fh_mut().unwrap().handle_bytes = Self::max_handle_bytes();
+
+        fh
+    }
+
+    /// Maximum possible value for the file_handle.handle_bytes field
+    pub fn max_handle_bytes() -> u32 {
+        // The size of libc::file_handle does not include the variable-length
+        // f_handle field
+        (Self::HANDLE_SIZE - std::mem::size_of::<libc::file_handle>()) as u32
+    }
+
+    pub fn mnt_id(&self) -> u32 {
+        u32::from_le(self.mount_id)
+    }
+
+    pub fn set_mnt_id(&mut self, mnt_id: u32) {
+        self.mount_id = u32::to_le(mnt_id)
+    }
+
+    pub fn to_fh(&self) -> Option<&libc::file_handle> {
+        // Safe, because FileHandle's size is always sufficient to fit the
+        // length field, which we check next
+        let fh =
+            unsafe {
+                &*std::mem::transmute::<*const u8, *const libc::file_handle>(self.handle_data.as_ptr())
+            };
+
+        if fh.handle_bytes > Self::max_handle_bytes() {
+            None
+        } else {
+            Some(fh)
+        }
+    }
+
+    pub fn to_fh_mut(&mut self) -> Option<&mut libc::file_handle> {
+        // Same as .to_fh(), just with mutable pointers
+        let fh =
+            unsafe {
+                &mut *std::mem::transmute::<*mut u8, *mut libc::file_handle>(self.handle_data.as_mut_ptr())
+            };
+
+        if fh.handle_bytes > Self::max_handle_bytes() {
+            None
+        } else {
+            Some(fh)
+        }
+    }
+
+    pub fn update_signature(&mut self, key: &orion::auth::SecretKey) -> io::Result<()> {
+        let sig = {
+            let msg = &self.as_slice()[0..(Self::HANDLE_SIZE + 4)];
+            helpers::authenticate(key, msg)
+                .into_io_result("Failed to generate MAC")?
+        };
+
+        for i in 0..8 {
+            self.sig[i] = sig.as_ref()[i];
+        }
+
+        Ok(())
+    }
+
+    pub fn check_signature(&self, key: &orion::auth::SecretKey) -> io::Result<()> {
+        use orion::hazardous::hash::blake2b;
+
+        let sig = blake2b::Digest::from_slice(&self.sig)
+            .into_io_result("Failed to retrieve MAC")?;
+
+        let msg = &self.as_slice()[0..(Self::HANDLE_SIZE + 4)];
+        helpers::authenticate_verify(&sig, key, msg)
+            .into_io_result("Failed to verify FileHandle MAC")
     }
 }
 

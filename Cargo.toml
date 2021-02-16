@@ -14,6 +14,7 @@ log = "0.4"
 orion = "0.15"
 # Match the version in vmm
 seccomp = { git = "https://github.com/firecracker-microvm/firecracker", tag = "v0.22.0" }
+static_assertions = "1.1.0"
 tempdir = "0.3"
 vhost-user-backend = { git = "https://github.com/rust-vmm/vhost-user-backend", rev = "3c97ba5" }
 vhost = { git = "https://github.com/rust-vmm/vhost", features = ["vhost-user-slave"] }

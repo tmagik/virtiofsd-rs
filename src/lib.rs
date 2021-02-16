@@ -4,6 +4,8 @@
 
 #[macro_use]
 extern crate log;
+#[macro_use]
+extern crate static_assertions;
 
 pub mod descriptor_utils;
 pub mod file_traits;
