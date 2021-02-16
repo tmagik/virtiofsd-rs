@@ -11,6 +11,7 @@ epoll = "4.3"
 futures = { version = "0.3", features = ["thread-pool"] }
 libc = { path = "/home/maxx/projects/rust-libc" }
 log = "0.4"
+orion = "0.15"
 # Match the version in vmm
 seccomp = { git = "https://github.com/firecracker-microvm/firecracker", tag = "v0.22.0" }
 tempdir = "0.3"
