@@ -509,8 +509,16 @@ impl PassthroughFs {
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
 
-        let f = openat(p.file.as_raw_fd(), name,
-                       libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
+        // TODO: Implement lookup of "..".  nfs requires that for exports with subtree_check
+        // enabled, so it can verify that a given file handles resides under the exported
+        // directory.
+        let f =
+            match name.to_str() {
+                Ok(".") => p.file.try_clone()?,
+                Ok("..") => return Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+                _ => openat(p.file.as_raw_fd(), name,
+                            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?
+            };
 
         let mut attr_flags: u32 = 0;
 
@@ -726,7 +734,8 @@ impl FileSystem for PassthroughFs {
             }),
         );
 
-        let mut opts = FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO;
+        let mut opts = FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO |
+                       FsOptions::EXPORT_SUPPORT;
         if self.cfg.writeback && capable.contains(FsOptions::WRITEBACK_CACHE) {
             opts |= FsOptions::WRITEBACK_CACHE;
             self.writeback.store(true, Ordering::Relaxed);
