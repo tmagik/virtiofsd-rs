@@ -500,6 +500,51 @@ impl PassthroughFs {
                (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW))
     }
 
+    fn get_inode<F>(&self, file_fn: F, st: &StatResult) -> io::Result<Inode>
+    where
+        F: FnOnce() -> io::Result<File>
+    {
+        let altkey = InodeAltKey {
+            ino: st.st.st_ino,
+            dev: st.st.st_dev,
+            mnt_id: st.mnt_id,
+        };
+        let data = self.inodes.read().unwrap().get_alt(&altkey).map(Arc::clone);
+
+        if let Some(data) = data {
+            // Matches with the release store in `forget`.
+            data.refcount.fetch_add(1, Ordering::Acquire);
+            Ok(data.inode)
+        } else {
+            let file = file_fn()?;
+
+            // There is a possible race here where 2 threads end up adding the same file
+            // into the inode list.  However, since each of those will get a unique Inode
+            // value and unique file descriptors this shouldn't be that much of a problem.
+            let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
+            self.inodes.write().unwrap().insert(
+                inode,
+                InodeAltKey {
+                    ino: st.st.st_ino,
+                    dev: st.st.st_dev,
+                    mnt_id: st.mnt_id,
+                },
+                Arc::new(InodeData {
+                    inode,
+                    key: InodeAltKey {
+                        ino: st.st.st_ino,
+                        dev: st.st.st_dev,
+                        mnt_id: st.mnt_id,
+                    },
+                    file,
+                    refcount: AtomicU64::new(1),
+                }),
+            );
+
+            Ok(inode)
+        }
+    }
+
     fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let p = self
             .inodes
@@ -531,46 +576,8 @@ impl PassthroughFs {
             attr_flags |= fuse::ATTR_SUBMOUNT;
         }
 
-        let altkey = InodeAltKey {
-            ino: st.st.st_ino,
-            dev: st.st.st_dev,
-            mnt_id: st.mnt_id,
-        };
-        let data = self.inodes.read().unwrap().get_alt(&altkey).map(Arc::clone);
-
-        let inode = if let Some(data) = data {
-            // Matches with the release store in `forget`.
-            data.refcount.fetch_add(1, Ordering::Acquire);
-            data.inode
-        } else {
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st.st_ino,
-                    dev: st.st.st_dev,
-                    mnt_id: st.mnt_id,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    key: InodeAltKey {
-                        ino: st.st.st_ino,
-                        dev: st.st.st_dev,
-                        mnt_id: st.mnt_id,
-                    },
-                    file: f,
-                    refcount: AtomicU64::new(1),
-                }),
-            );
-
-            inode
-        };
-
         Ok(Entry {
-            inode,
+            inode: self.get_inode(|| Ok(f), &st)?,
             generation: 0,
             attr: st.st,
             attr_flags,
