@@ -500,6 +500,33 @@ impl PassthroughFs {
                (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW))
     }
 
+    fn new_inode(&self, file: File, st: &StatResult) -> Inode {
+        // There is a possible race here where 2 threads end up adding the same file
+        // into the inode list.  However, since each of those will get a unique Inode
+        // value and unique file descriptors this shouldn't be that much of a problem.
+        let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
+        self.inodes.write().unwrap().insert(
+            inode,
+            InodeAltKey {
+                ino: st.st.st_ino,
+                dev: st.st.st_dev,
+                mnt_id: st.mnt_id,
+            },
+            Arc::new(InodeData {
+                inode,
+                key: InodeAltKey {
+                    ino: st.st.st_ino,
+                    dev: st.st.st_dev,
+                    mnt_id: st.mnt_id,
+                },
+                file,
+                refcount: AtomicU64::new(1),
+            }),
+        );
+
+        inode
+    }
+
     fn get_inode<F>(&self, file_fn: F, st: &StatResult) -> io::Result<Inode>
     where
         F: FnOnce() -> io::Result<File>
@@ -517,31 +544,7 @@ impl PassthroughFs {
             Ok(data.inode)
         } else {
             let file = file_fn()?;
-
-            // There is a possible race here where 2 threads end up adding the same file
-            // into the inode list.  However, since each of those will get a unique Inode
-            // value and unique file descriptors this shouldn't be that much of a problem.
-            let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
-            self.inodes.write().unwrap().insert(
-                inode,
-                InodeAltKey {
-                    ino: st.st.st_ino,
-                    dev: st.st.st_dev,
-                    mnt_id: st.mnt_id,
-                },
-                Arc::new(InodeData {
-                    inode,
-                    key: InodeAltKey {
-                        ino: st.st.st_ino,
-                        dev: st.st.st_dev,
-                        mnt_id: st.mnt_id,
-                    },
-                    file,
-                    refcount: AtomicU64::new(1),
-                }),
-            );
-
-            Ok(inode)
+            Ok(self.new_inode(file, st))
         }
     }
 
