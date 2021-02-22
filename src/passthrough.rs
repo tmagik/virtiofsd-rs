@@ -216,6 +216,20 @@ fn statx(dir: &File, pathname: &CStr) -> io::Result<StatResult> {
     }
 }
 
+fn openat(dirfd: RawFd, pathname: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // Safe because this doesn't modify any memory and we check the return value.
+    let fd = unsafe {
+        libc::openat(dirfd, pathname.as_ptr(), flags)
+    };
+
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // Safe because we just opened this fd.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
 /// The caching policy that the file system should report to the FUSE client. By default the FUSE
 /// protocol uses close-to-open consistency. This means that any cached contents of the file are
 /// invalidated the next time that file is opened.
@@ -382,29 +396,14 @@ pub struct PassthroughFs {
 
 impl PassthroughFs {
     pub fn new(cfg: Config) -> io::Result<PassthroughFs> {
-        let fd = if let Some(fd) = cfg.proc_sfd_rawfd {
-            fd
+        let proc_self_fd = if let Some(fd) = cfg.proc_sfd_rawfd {
+            // Safe because this fd was provided by our caller.
+            unsafe { File::from_raw_fd(fd) }
         } else {
             // Safe because this is a constant value and a valid C string.
             let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(PROC_CSTR) };
-
-            // Safe because this doesn't modify any memory and we check the return value.
-            let fd = unsafe {
-                libc::openat(
-                    libc::AT_FDCWD,
-                    proc_cstr.as_ptr(),
-                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            fd
+            openat(libc::AT_FDCWD, proc_cstr, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?
         };
-
-        // Safe because we just opened this fd or it was provided by our caller.
-        let proc_self_fd = unsafe { File::from_raw_fd(fd) };
 
         // Safe because this is a constant value and a valid C string.
         let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
@@ -494,23 +493,11 @@ impl PassthroughFs {
             flags &= !libc::O_APPEND;
         }
 
-        // Safe because this doesn't modify any memory and we check the return value. We don't
-        // really check `flags` because if the kernel can't handle poorly specified flags then we
-        // have much bigger problems. Also, clear the `O_NOFOLLOW` flag if it is set since we need
-        // to follow the `/proc/self/fd` symlink to get the file.
-        let fd = unsafe {
-            libc::openat(
-                self.proc_self_fd.as_raw_fd(),
-                pathname.as_ptr(),
-                (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safe because we just opened this fd.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        // We don't really check `flags` because if the kernel can't handle poorly specified flags
+        // then we have much bigger problems. Also, clear the `O_NOFOLLOW` flag if it is set since
+        // we need to follow the `/proc/self/fd` symlink to get the file.
+        openat(self.proc_self_fd.as_raw_fd(), &pathname,
+               (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW))
     }
 
     fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -522,20 +509,8 @@ impl PassthroughFs {
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
 
-        // Safe because this doesn't modify any memory and we check the return value.
-        let fd = unsafe {
-            libc::openat(
-                p.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safe because we just opened this fd.
-        let f = unsafe { File::from_raw_fd(fd) };
+        let f = openat(p.file.as_raw_fd(), name,
+                       libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
 
         let mut attr_flags: u32 = 0;
 
@@ -717,22 +692,10 @@ impl FileSystem for PassthroughFs {
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
-        // Safe because this doesn't modify any memory and we check the return value.
         // We use `O_PATH` because we just want this for traversing the directory tree
         // and not for actually reading the contents.
-        let fd = unsafe {
-            libc::openat(
-                libc::AT_FDCWD,
-                root.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // Safe because we just opened this fd above.
-        let f = unsafe { File::from_raw_fd(fd) };
+        let f = openat(libc::AT_FDCWD, &root,
+                       libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
 
         let st = self.stat(&f)?;
 
