@@ -106,6 +106,10 @@ impl SafeStatXAccess for libc::statx {
     }
 }
 
+#[cfg(all(feature = "enable-statx", feature = "disable-statx"))]
+compile_error!("Features enable-statx and disable-statx cannot be enabled at the same time");
+
+#[cfg(feature = "enable-statx")]
 pub fn statx(f: &File) -> io::Result<StatExt> {
     let mut stx_ui = MaybeUninit::<libc::statx>::zeroed();
 
@@ -137,4 +141,9 @@ pub fn statx(f: &File) -> io::Result<StatExt> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(feature = "disable-statx")]
+pub fn statx(_f: &File) -> io::Result<StatExt> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }

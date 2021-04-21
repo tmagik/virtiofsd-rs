@@ -29,3 +29,13 @@ virtio-bindings = { version = "0.1", features = ["virtio-v5_0_0"] }
 vm-memory = "0.4"
 vm-virtio = { git = "https://github.com/rust-vmm/vm-virtio" }
 vmm-sys-util = "0.7"
+
+[build-dependencies]
+tempdir = "0.3"
+cc = "1.0"
+
+[features]
+# By default, presence of statx() in the libc is auto-detected by build.rs.
+# Using either of these two features allows overriding the auto-detection.
+enable-statx = []
+disable-statx = []
