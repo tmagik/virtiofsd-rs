@@ -17,7 +17,6 @@ impl ScopedCap {
     ///
     /// Note: this will immediately attempt to drop the capability it is meant
     /// to scope.
-    #[allow(dead_code)]
     pub fn new(
         cap_set: caps::CapSet,
         cap: caps::Capability,

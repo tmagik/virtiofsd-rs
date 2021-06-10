@@ -671,8 +671,17 @@ impl PassthroughFs {
         &self,
         inode: Inode,
         flags: u32,
-        _open_flags: fuse::OpenFlags,
+        open_flags: fuse::OpenFlags,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+        let _kill_cap = if self.killpriv_v2.load(Ordering::Relaxed)
+            && open_flags.contains(fuse::OpenFlags::KILL_SUIDGID)
+            && flags & (libc::O_TRUNC as u32) != 0
+        {
+            self.drop_fsetid()
+        } else {
+            None
+        };
+
         let file = RwLock::new(self.open_inode(inode, flags as i32)?);
 
         if flags & (libc::O_TRUNC as u32) != 0 {
@@ -784,6 +793,16 @@ impl PassthroughFs {
                     }
                 }
             }
+        }
+    }
+
+    fn drop_fsetid(&self) -> Option<killpriv::ScopedCap> {
+        let set = caps::CapSet::Effective;
+        let cap = caps::Capability::CAP_FSETID;
+        if caps::has_cap(None, set, cap).ok()? {
+            killpriv::ScopedCap::new(set, cap).ok()
+        } else {
+            None
         }
     }
 }
@@ -1215,7 +1234,8 @@ impl FileSystem for PassthroughFs {
         let mut f = data.file.read().unwrap().try_clone().unwrap();
 
         {
-            let _killpriv_guard = if kill_priv {
+            let _cap_guard = self.drop_fsetid();
+            let _killpriv_guard = if kill_priv && !self.killpriv_v2.load(Ordering::Relaxed) {
                 // We need to change credentials during a write so that the kernel will remove
                 // setuid or setgid bits from the file if it was written to by someone other than
                 // the owner.
@@ -1315,6 +1335,14 @@ impl FileSystem for PassthroughFs {
 
             self.drop_security_capability(inode_file.as_raw_fd())?;
 
+            let _cap_guard = if self.killpriv_v2.load(Ordering::Relaxed)
+                && valid.contains(SetattrValid::KILL_SUIDGID)
+            {
+                self.drop_fsetid()
+            } else {
+                None
+            };
+
             // Safe because this is a constant value and a valid C string.
             let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
 
@@ -1341,6 +1369,15 @@ impl FileSystem for PassthroughFs {
                     assert!(rdwr_inode_file);
                     inode_file.as_raw_fd()
                 }
+            };
+
+            let _ = self.drop_security_capability(fd)?;
+            let _cap_guard = if self.killpriv_v2.load(Ordering::Relaxed)
+                && valid.contains(SetattrValid::KILL_SUIDGID)
+            {
+                self.drop_fsetid()
+            } else {
+                None
             };
 
             // Safe because this doesn't modify any memory and we check the return value.

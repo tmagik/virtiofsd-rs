@@ -914,7 +914,8 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::HAS_IOCTL_DIR
             | FsOptions::ATOMIC_O_TRUNC
             | FsOptions::MAX_PAGES
-            | FsOptions::SUBMOUNTS;
+            | FsOptions::SUBMOUNTS
+            | FsOptions::HANDLE_KILLPRIV_V2;
 
         let capable = FsOptions::from_bits_truncate(flags);
 
