@@ -40,6 +40,7 @@ bitflags! {
         const ATIME_NOW = FATTR_ATIME_NOW;
         const MTIME_NOW = FATTR_MTIME_NOW;
         const CTIME = FATTR_CTIME;
+        const KILL_SUIDGID = 1 << 11;
     }
 }
 
