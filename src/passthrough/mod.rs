@@ -662,7 +662,12 @@ impl PassthroughFs {
         })
     }
 
-    fn do_open(&self, inode: Inode, flags: u32) -> io::Result<(Option<Handle>, OpenOptions)> {
+    fn do_open(
+        &self,
+        inode: Inode,
+        flags: u32,
+        _open_flags: fuse::OpenFlags,
+    ) -> io::Result<(Option<Handle>, OpenOptions)> {
         let file = RwLock::new(self.open_inode(inode, flags as i32)?);
 
         if flags & (libc::O_TRUNC as u32) != 0 {
@@ -965,7 +970,11 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, flags | (libc::O_DIRECTORY as u32))
+        self.do_open(
+            inode,
+            flags | (libc::O_DIRECTORY as u32),
+            fuse::OpenFlags::empty(),
+        )
     }
 
     fn releasedir(
@@ -1041,8 +1050,9 @@ impl FileSystem for PassthroughFs {
         _ctx: Context,
         inode: Inode,
         flags: u32,
+        open_flags: fuse::OpenFlags,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
-        self.do_open(inode, flags)
+        self.do_open(inode, flags, open_flags)
     }
 
     fn release(

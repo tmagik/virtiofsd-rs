@@ -13,10 +13,10 @@ use crate::fuse;
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
 pub use fuse::FsOptions;
-pub use fuse::OpenOptions;
 pub use fuse::RemovemappingOne;
 pub use fuse::SetattrValid;
 pub use fuse::ROOT_ID;
+pub use fuse::{OpenFlags, OpenOptions};
 
 /// Information about a path in the filesystem.
 pub struct Entry {
@@ -624,6 +624,7 @@ pub trait FileSystem {
         ctx: Context,
         inode: Self::Inode,
         flags: u32,
+        fuse_flags: OpenFlags,
     ) -> io::Result<(Option<Self::Handle>, OpenOptions)> {
         // Matches the behavior of libfuse.
         Ok((None, OpenOptions::empty()))

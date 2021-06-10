@@ -539,12 +539,16 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn open(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
-        let OpenIn { flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
+        let OpenIn {
+            flags, fuse_flags, ..
+        } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .open(Context::from(in_header), in_header.nodeid.into(), flags)
-        {
+        match self.fs.open(
+            Context::from(in_header),
+            in_header.nodeid.into(),
+            flags,
+            fuse_flags,
+        ) {
             Ok((handle, opts)) => {
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),

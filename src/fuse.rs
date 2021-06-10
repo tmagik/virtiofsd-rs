@@ -69,6 +69,13 @@ bitflags! {
     }
 }
 
+bitflags! {
+    #[derive(Default)]
+    pub struct OpenFlags: u32 {
+        const KILL_SUIDGID = 1 << 0;
+    }
+}
+
 // INIT request/reply flags.
 
 /// Asynchronous read requests.
@@ -764,7 +771,7 @@ impl From<SetattrIn> for libc::stat64 {
 #[derive(Debug, Default, Copy, Clone)]
 pub struct OpenIn {
     pub flags: u32,
-    pub unused: u32,
+    pub fuse_flags: OpenFlags,
 }
 unsafe impl ByteValued for OpenIn {}
 
