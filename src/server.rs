@@ -638,7 +638,7 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         let delayed_write = write_flags & WRITE_CACHE != 0;
-        let kill_priv = write_flags & WRITE_KILL_PRIV != 0;
+        let kill_priv = write_flags & WRITE_KILL_SUIDGID != 0;
 
         let data_reader = ZcReader(r);
 

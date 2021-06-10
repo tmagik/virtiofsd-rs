@@ -382,8 +382,17 @@ pub const WRITE_CACHE: u32 = 1;
 /// `lock_owner` field is valid.
 pub const WRITE_LOCKOWNER: u32 = 2;
 
-/// Kill suid and sgid bits
-pub const WRITE_KILL_PRIV: u32 = 4;
+/// Kill SUID/SGID bits (SGID conditional on whether g-x is set); kill FSETID
+/// cap.
+pub const WRITE_KILL_SUIDGID: u32 = 1 << 2;
+
+bitflags! {
+    pub struct WriteFlags: u32 {
+        const WRITE_CACHE = WRITE_CACHE;
+        const WRITE_LOCKOWNER = WRITE_LOCKOWNER;
+        const WRITE_KILL_SUIDGID = WRITE_KILL_SUIDGID;
+    }
+}
 
 // Read flags.
 pub const READ_LOCKOWNER: u32 = 2;
