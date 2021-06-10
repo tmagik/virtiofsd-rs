@@ -159,6 +159,8 @@ const EXPLICIT_INVAL_DATA: u32 = 33_554_432;
 /// Kernel supports auto-mounting directory submounts
 const SUBMOUNTS: u32 = 134_217_728;
 
+const HANDLE_KILLPRIV_V2: u32 = 1 << 28;
+
 bitflags! {
     /// A bitfield passed in as a parameter to and returned from the `init` method of the
     /// `FileSystem` trait.
@@ -368,6 +370,10 @@ bitflags! {
         /// Setting (or not setting) this flag in the `FsOptions` returned from the `init` method
         /// has no effect.
         const SUBMOUNTS = SUBMOUNTS;
+
+        /// Entrusts the server with killing the SUIDGID bits & FSETID cap on
+        /// write/chown/trunc.
+        const HANDLE_KILLPRIV_V2 = HANDLE_KILLPRIV_V2;
     }
 }
 

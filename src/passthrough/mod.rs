@@ -424,6 +424,9 @@ pub struct PassthroughFs {
     // Whether the statx() system call is available.
     use_statx: bool,
 
+    // Whether killpriv v2 was negotiated.
+    killpriv_v2: AtomicBool,
+
     cfg: Config,
 }
 
@@ -468,6 +471,7 @@ impl PassthroughFs {
             proc_self_fd,
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
+            killpriv_v2: AtomicBool::new(false),
             use_statx,
             cfg,
         };
@@ -916,6 +920,9 @@ impl FileSystem for PassthroughFs {
             } else {
                 eprintln!("Warning: Cannot announce submounts, client does not support it");
             }
+        }
+        if capable.contains(FsOptions::HANDLE_KILLPRIV_V2) {
+            self.killpriv_v2.store(true, Ordering::Relaxed);
         }
         Ok(opts)
     }
