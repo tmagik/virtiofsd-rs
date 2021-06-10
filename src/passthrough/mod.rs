@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 pub mod file_handle;
+mod killpriv;
 pub mod stat;
 pub mod xattrmap;
 
