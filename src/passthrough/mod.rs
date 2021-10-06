@@ -14,7 +14,7 @@ use crate::filesystem::{
 use crate::fuse;
 use crate::multikey::MultikeyBTreeMap;
 use crate::read_dir::ReadDir;
-use file_handle::{FileHandle, MountFds};
+use file_handle::{FileHandle, MountFds, OpenableFileHandle};
 use stat::{stat64, statx, StatExt};
 use std::borrow::Cow;
 use std::collections::btree_map;
@@ -47,16 +47,7 @@ enum InodeAltKey {
 
 enum FileOrHandle {
     File(File),
-    Handle(FileHandle),
-}
-
-impl FileOrHandle {
-    fn handle(&self) -> Option<&FileHandle> {
-        match self {
-            FileOrHandle::File(_) => None,
-            FileOrHandle::Handle(h) => Some(h),
-        }
-    }
+    Handle(OpenableFileHandle),
 }
 
 struct InodeData {
@@ -593,16 +584,25 @@ impl PassthroughFs {
         let p_file = p.get_file(&self.mount_fds)?;
 
         let handle = if self.cfg.inode_file_handles {
-            FileHandle::from_name_at_with_mount_fds(&p_file, name, &self.mount_fds, |fd, flags| {
-                reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
-            })
+            // Ignore errors, because having a handle is optional
+            FileHandle::from_name_at(&p_file, name).ok()
         } else {
-            Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            None
         };
 
-        // Ignore errors, because having a handle is optional
-        let file_or_handle = if let Ok(h) = handle {
-            FileOrHandle::Handle(h)
+        let openable_handle = handle
+            .as_ref()
+            .map(|h| {
+                h.to_openable(&self.mount_fds, |fd, flags| {
+                    reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
+                })
+                .ok() // Ignore errors, because having a handle is optional
+            })
+            .flatten();
+
+        // Open an O_PATH fd unless our handle is usable
+        let path_fd = if openable_handle.is_some() {
+            None
         } else {
             // Safe because this doesn't modify any memory and we check the return value.
             let fd = unsafe {
@@ -617,14 +617,14 @@ impl PassthroughFs {
             }
 
             // Safe because we just opened this fd.
-            FileOrHandle::File(unsafe { File::from_raw_fd(fd) })
+            Some(unsafe { File::from_raw_fd(fd) })
         };
 
         let mut attr_flags: u32 = 0;
 
-        let st = match &file_or_handle {
-            FileOrHandle::File(f) => self.stat(f, None)?,
-            FileOrHandle::Handle(_) => self.stat(&p_file, Some(name))?,
+        let st = match &path_fd {
+            Some(f) => self.stat(f, None)?,
+            None => self.stat(&p_file, Some(name))?,
         };
 
         if st.st.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -642,7 +642,7 @@ impl PassthroughFs {
         // Note that this will always be `None` if `cfg.inode_file_handles` is false, but we only
         // really need this alt key when we do not have an `O_PATH` fd open for every inode.  So if
         // `cfg.inode_file_handles` is false, we do not need this key anyway.
-        let handle_altkey = file_or_handle.handle().map(|h| InodeAltKey::Handle(*h));
+        let handle_altkey = handle.map(InodeAltKey::Handle);
 
         let data = {
             let inodes = self.inodes.read().unwrap();
@@ -677,6 +677,12 @@ impl PassthroughFs {
             // value and unique file descriptors this shouldn't be that much of a problem.
             let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
             let mut inodes = self.inodes.write().unwrap();
+
+            let file_or_handle = match (openable_handle, path_fd) {
+                (Some(h), None) => FileOrHandle::Handle(h),
+                (None, Some(f)) => FileOrHandle::File(f),
+                _ => unreachable!(),
+            };
 
             inodes.insert(
                 inode,
@@ -877,19 +883,25 @@ impl FileSystem for PassthroughFs {
         let root = CString::new(self.cfg.root_dir.as_str()).expect("CString::new failed");
 
         let handle = if self.cfg.inode_file_handles {
-            FileHandle::from_name_at_with_mount_fds(
-                &libc::AT_FDCWD,
-                &root,
-                &self.mount_fds,
-                |fd, flags| reopen_fd_through_proc(&fd, flags, &self.proc_self_fd),
-            )
+            // Ignore errors, because having a handle is optional
+            FileHandle::from_name_at(&libc::AT_FDCWD, &root).ok()
         } else {
-            Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            None
         };
 
-        // Ignore errors, because having a handle is optional
-        let file_or_handle = if let Ok(h) = handle {
-            FileOrHandle::Handle(h)
+        let openable_handle = handle
+            .as_ref()
+            .map(|h| {
+                h.to_openable(&self.mount_fds, |fd, flags| {
+                    reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
+                })
+                .ok() // Ignore errors, because having a handle is optional
+            })
+            .flatten();
+
+        // Open an O_PATH fd unless our handle is usable
+        let path_fd = if openable_handle.is_some() {
+            None
         } else {
             // Safe because this doesn't modify any memory and we check the return value.
             // We use `O_PATH` because we just want this for traversing the directory tree
@@ -906,12 +918,12 @@ impl FileSystem for PassthroughFs {
             }
 
             // Safe because we just opened this fd above.
-            FileOrHandle::File(unsafe { File::from_raw_fd(fd) })
+            Some(unsafe { File::from_raw_fd(fd) })
         };
 
-        let st = match &file_or_handle {
-            FileOrHandle::File(f) => self.stat(f, None)?,
-            FileOrHandle::Handle(_) => self.stat(&libc::AT_FDCWD, Some(&root))?,
+        let st = match &path_fd {
+            Some(f) => self.stat(f, None)?,
+            None => self.stat(&libc::AT_FDCWD, Some(&root))?,
         };
 
         // Safe because this doesn't modify any memory and there is no need to check the return
@@ -919,13 +931,13 @@ impl FileSystem for PassthroughFs {
         // we want the client to be able to set all the bits in the mode.
         unsafe { libc::umask(0o000) };
 
-        // Copy file handle (if there is one) before moving file_or_handle into the new InodeData
-        // object
-        // (This is always `None` if `cfg.inode_file_handles` is false.  As explained in
-        // `do_lookup()`, that is alright.)
-        let handle_altkey = file_or_handle.handle().map(|h| InodeAltKey::Handle(*h));
-
         let mut inodes = self.inodes.write().unwrap();
+
+        let file_or_handle = match (openable_handle, path_fd) {
+            (Some(h), None) => FileOrHandle::Handle(h),
+            (None, Some(f)) => FileOrHandle::File(f),
+            _ => unreachable!(),
+        };
 
         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
         inodes.insert(
@@ -947,8 +959,8 @@ impl FileSystem for PassthroughFs {
             },
             fuse::ROOT_ID,
         );
-        if let Some(altkey) = handle_altkey {
-            inodes.insert_alt(altkey, fuse::ROOT_ID);
+        if let Some(h) = handle {
+            inodes.insert_alt(InodeAltKey::Handle(h), fuse::ROOT_ID);
         }
 
         let mut opts = if self.cfg.readdirplus {
