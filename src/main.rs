@@ -29,6 +29,7 @@ use virtio_queue::DescriptorChain;
 use virtiofsd_rs::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
 use virtiofsd_rs::filesystem::FileSystem;
 use virtiofsd_rs::passthrough::{self, CachePolicy, PassthroughFs};
+use virtiofsd_rs::qemu_dbus::QemuDBus;
 use virtiofsd_rs::sandbox::{Sandbox, SandboxMode};
 use virtiofsd_rs::seccomp::enable_seccomp;
 use virtiofsd_rs::server::Server;
@@ -538,6 +539,14 @@ struct Opt {
     /// Options in a format compatible with the legacy implementation
     #[structopt(short = "o")]
     compat_options: Option<Vec<String>>,
+
+    /// DBus address to which to connect
+    #[structopt(long)]
+    dbus_address: Option<String>,
+
+    /// dbus-vmstate ID to present to QEMU
+    #[structopt(long)]
+    dbus_id: Option<String>,
 }
 
 fn parse_compat(opt: Opt) -> Result<Opt> {
@@ -674,8 +683,8 @@ fn main() {
         }
     };
 
-    if let Some(group_name) = opt.socket_group {
-        let c_name = CString::new(group_name).expect("invalid group name");
+    if let Some(group_name) = opt.socket_group.as_ref() {
+        let c_name = CString::new(group_name.clone()).expect("invalid group name");
         let group = unsafe { libc::getgrnam(c_name.as_ptr()) };
         if group.is_null() {
             error!("Couldn't resolve the group name specified for the socket path");
@@ -703,6 +712,22 @@ fn main() {
     } else {
         None
     };
+
+    let mut dbus_con = opt.dbus_id.as_ref().map(|id| {
+        let addr = if let Some(addr) = opt.dbus_address.as_ref() {
+            addr
+        } else {
+            error!("--dbus-id requires --dbus-address");
+            process::exit(1);
+        };
+        match QemuDBus::connect(addr, id.clone()) {
+            Ok(con) => con,
+            Err(e) => {
+                eprintln!("Failed to connect to DBus {}: {}", addr, e);
+                process::exit(1);
+            }
+        }
+    });
 
     let mut sandbox = Sandbox::new(shared_dir.to_string(), sandbox_mode, rlimit_nofile);
     let fs_cfg = match sandbox.enter().unwrap() {
@@ -770,6 +795,10 @@ fn main() {
     )
     .unwrap();
 
+    if let Some(con) = dbus_con.as_mut() {
+        con.start().unwrap();
+    }
+
     if let Err(e) = daemon.start(listener) {
         error!("Failed to start daemon: {:?}", e);
         process::exit(1);
@@ -777,6 +806,10 @@ fn main() {
 
     if let Err(e) = daemon.wait() {
         error!("Waiting for daemon failed: {:?}", e);
+    }
+
+    if let Some(con) = dbus_con.as_mut() {
+        con.quit().unwrap();
     }
 
     let kill_evt = fs_backend
