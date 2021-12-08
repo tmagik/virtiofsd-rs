@@ -689,6 +689,33 @@ impl PassthroughFs {
             .into_file()
     }
 
+    fn get_file_handle_opt(&self, fd: &impl AsRawFd) -> io::Result<Option<FileHandle>> {
+        let handle = match self.cfg.inode_file_handles {
+            InodeFileHandlesMode::Never => None,
+            InodeFileHandlesMode::Fallback | InodeFileHandlesMode::Mandatory => {
+                FileHandle::from_fd(fd)?
+            }
+        };
+
+        if handle.is_none() {
+            // FIXME: Get FS and so on
+            // (Perhaps have some function to get FS name and check whether it’s marked as
+            // NO ERRORS ANYMORE?)
+            match self.cfg.inode_file_handles {
+                InodeFileHandlesMode::Never => (),
+                InodeFileHandlesMode::Fallback => {
+                    warn!("Filesystem does not support file handles, falling back to O_PATH FDs")
+                }
+                InodeFileHandlesMode::Mandatory => {
+                    error!("Filesystem does not support file handles");
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+            }
+        }
+
+        Ok(handle)
+    }
+
     fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
         let p = self
             .inodes
@@ -717,15 +744,7 @@ impl PassthroughFs {
             unsafe { File::from_raw_fd(fd) }
         };
 
-        let handle = match self.cfg.inode_file_handles {
-            InodeFileHandlesMode::Never => None,
-            InodeFileHandlesMode::Fallback => FileHandle::from_fd(&path_fd)?,
-            InodeFileHandlesMode::Mandatory => Some(
-                FileHandle::from_fd(&path_fd)?
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?,
-            ),
-        };
-
+        let handle = self.get_file_handle_opt(&path_fd)?;
         let st = self.stat(&path_fd, None)?;
 
         let mut attr_flags: u32 = 0;
@@ -775,9 +794,17 @@ impl PassthroughFs {
             data.inode
         } else {
             let file_or_handle = if let Some(h) = handle.as_ref() {
-                FileOrHandle::Handle(h.to_openable(&self.mount_fds, |fd, flags| {
-                    reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
-                })?)
+                FileOrHandle::Handle(
+                    h.to_openable(&self.mount_fds, |fd, flags| {
+                        reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
+                    })
+                    .map_err(|(e, msg)| {
+                        if let Some(msg) = msg {
+                            error!("{}", msg);
+                        }
+                        e
+                    })?,
+                )
             } else {
                 FileOrHandle::File(path_fd)
             };
@@ -998,21 +1025,21 @@ impl FileSystem for PassthroughFs {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )?;
 
-        let handle = match self.cfg.inode_file_handles {
-            InodeFileHandlesMode::Never => None,
-            InodeFileHandlesMode::Fallback => FileHandle::from_fd(&path_fd)?,
-            InodeFileHandlesMode::Mandatory => Some(
-                FileHandle::from_fd(&path_fd)?
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?,
-            ),
-        };
-
+        let handle = self.get_file_handle_opt(&path_fd)?;
         let st = self.stat(&path_fd, None)?;
 
         let file_or_handle = if let Some(h) = handle.as_ref() {
-            FileOrHandle::Handle(h.to_openable(&self.mount_fds, |fd, flags| {
-                reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
-            })?)
+            FileOrHandle::Handle(
+                h.to_openable(&self.mount_fds, |fd, flags| {
+                    reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
+                })
+                .map_err(|(e, msg)| {
+                    if let Some(msg) = msg {
+                        error!("{}", msg);
+                    }
+                    e
+                })?,
+            )
         } else {
             FileOrHandle::File(path_fd)
         };

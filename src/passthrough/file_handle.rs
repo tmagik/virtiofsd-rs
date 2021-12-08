@@ -189,7 +189,7 @@ impl FileHandle {
         &self,
         mount_fds: &MountFds,
         reopen_fd: F,
-    ) -> io::Result<OpenableFileHandle>
+    ) -> Result<OpenableFileHandle, (io::Error, Option<String>)>
     where
         F: FnOnce(RawFd, libc::c_int) -> io::Result<File>,
     {
@@ -213,33 +213,72 @@ impl FileHandle {
             // safe to open.
             // [1] While mount points are commonly directories, it is entirely possible for a
             //     filesystem's root inode to be a regular or even special file.
-            let mount_point = mount_fds.get_mount_root(self.mnt_id)?;
-            let c_mount_point = CString::new(mount_point)?;
+            let mount_point = mount_fds.get_mount_root(self.mnt_id).map_err(|e| {
+                (
+                    e,
+                    Some(format!(
+                        "Failed to find mount root for mount ID {}",
+                        self.mnt_id
+                    )),
+                )
+            })?;
+
+            // Clone `mount_point` so we can still use it in error messages
+            let c_mount_point = CString::new(mount_point.clone()).map_err(|e| {
+                let msg = format!("Failed to convert \"{}\" to a CString: {}", mount_point, e);
+                (e.into(), Some(msg))
+            })?;
+
             let mount_point_fd = unsafe { libc::open(c_mount_point.as_ptr(), libc::O_PATH) };
             if mount_point_fd < 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                let msg = format!("Failed to open \"{}\": {}", mount_point, err);
+                return Err((err, Some(msg)));
             }
 
             // Safe because we have just opened this FD
             let mount_point_path = unsafe { File::from_raw_fd(mount_point_fd) };
 
             // Ensure that `mount_point_path` refers to an inode with the mount ID we need
-            let stx = statx(&mount_point_path, None)?;
+            let stx = statx(&mount_point_path, None).map_err(|e| {
+                let msg = format!("Failed to stat \"{}\": {}", mount_point, e);
+                (e, Some(msg))
+            })?;
+
             if stx.mnt_id != self.mnt_id {
-                return Err(io::Error::from_raw_os_error(libc::EIO));
+                return Err((
+                    io::Error::from_raw_os_error(libc::EIO),
+                    Some(format!(
+                        "Mount point's ({}) mount ID ({}) does not match expected value ({})",
+                        mount_point, stx.mnt_id, self.mnt_id
+                    )),
+                ));
             }
 
             // Ensure that we can safely reopen `mount_point_path` with `O_RDONLY`
             let file_type = stx.st.st_mode & libc::S_IFMT;
             if file_type != libc::S_IFREG && file_type != libc::S_IFDIR {
-                return Err(io::Error::from_raw_os_error(libc::EIO));
+                return Err((
+                    io::Error::from_raw_os_error(libc::EIO),
+                    Some(format!(
+                        "Mount point \"{}\" is not a regular file or directory",
+                        mount_point
+                    )),
+                ));
             }
 
             // Now that we know that this is a regular file or directory, really open it
             let file = reopen_fd(
                 mount_point_path.as_raw_fd(),
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )?;
+            )
+            .map_err(|e| {
+                let msg = format!(
+                    "Failed to reopen mount point \"{}\" for reading: {}",
+                    mount_point, e
+                );
+                (e, Some(msg))
+            })?;
 
             let mount_fds_locked = mount_fds.map.write();
 
