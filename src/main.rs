@@ -756,7 +756,7 @@ fn main() {
         None
     };
 
-    let mut sandbox = Sandbox::new(shared_dir.to_string(), sandbox_mode, rlimit_nofile);
+    let mut sandbox = Sandbox::new(shared_dir.to_string(), sandbox_mode, rlimit_nofile).unwrap();
     let fs_cfg = match sandbox.enter().unwrap() {
         Some(child_pid) => {
             drop_parent_capabilities();
