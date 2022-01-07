@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::passthrough::stat::statx;
+use crate::passthrough::stat::{statx, MountId};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -25,7 +25,7 @@ struct MountFd {
  * given mount ID, so that when opening a handle we can look it up.
  */
 pub struct MountFds {
-    map: Arc<RwLock<HashMap<u64, MountFd>>>,
+    map: Arc<RwLock<HashMap<MountId, MountFd>>>,
 
     /// /proc/self/mountinfo
     mountinfo: Mutex<File>,
@@ -44,13 +44,13 @@ struct CFileHandle {
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 pub struct FileHandle {
-    mnt_id: u64,
+    mnt_id: MountId,
     handle: CFileHandle,
 }
 
 pub struct OpenableFileHandle {
     handle: FileHandle,
-    mount_fd_map: Arc<RwLock<HashMap<u64, MountFd>>>,
+    mount_fd_map: Arc<RwLock<HashMap<MountId, MountFd>>>,
 }
 
 extern "C" {
@@ -81,7 +81,7 @@ impl MountFds {
     }
 
     /// Given a mount ID, return the mount root path (by reading `/proc/self/mountinfo`)
-    fn get_mount_root(&self, mount_id: u64) -> io::Result<String> {
+    fn get_mount_root(&self, mount_id: MountId) -> io::Result<String> {
         let mountinfo = {
             let mountinfo_file = &mut *self.mountinfo.lock().unwrap();
 
@@ -96,7 +96,7 @@ impl MountFds {
         let path = mountinfo.split('\n').find_map(|line| {
             let mut columns = line.split(char::is_whitespace);
 
-            if columns.next()?.parse::<u64>().ok()? != mount_id {
+            if columns.next()?.parse::<MountId>().ok()? != mount_id {
                 return None;
             }
 
@@ -155,7 +155,7 @@ impl FileHandle {
         };
         if ret == 0 {
             Ok(Some(FileHandle {
-                mnt_id: mount_id as u64,
+                mnt_id: mount_id as MountId,
                 handle: c_fh,
             }))
         } else {
