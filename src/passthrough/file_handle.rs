@@ -32,6 +32,10 @@ pub struct MountFds {
 
     /// An optional prefix to strip from all mount points in mountinfo
     mountprefix: Option<String>,
+
+    /// Whether we have logged an error for file handles on this filesystem
+    /// (Having an entry means yes)
+    error_logged: Arc<RwLock<HashMap<MountId, ()>>>,
 }
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
@@ -53,6 +57,40 @@ pub struct OpenableFileHandle {
     mount_fd_map: Arc<RwLock<HashMap<MountId, MountFd>>>,
 }
 
+/**
+ * Error object (to be used as `Result<T, MPRError>`) for mount-point-related errors (hence MPR).
+ * Includes a description (that is auto-generated from the `io::Error` at first), which can be
+ * overridden with `MPRError::set_desc()`, or given a prefix with `MPRError::prefix()`.
+ *
+ * The full description can be retrieved with `MPRError::description()`, although setting `silent`
+ * to `true` (through `MPRError::silence()`) can suppress this.
+ * The intended usage of `silent` is to suppress consecutive error messages for a given filesystem,
+ * i.e. so that errors are only logged once per filesystem.
+ *
+ * Naturally, a "mount-point-related" error should be associated with some mount point, which is
+ * reflected in `fs_mount_id` and `fs_mount_root`.  Setting these values will improve the error
+ * description, because `MPRError::description()` will prepend these values to the returned value.
+ *
+ * To achieve this association, `MPRError` objects should be created through
+ * `MountFds::error_for()`, which obtains the mount root path for the given mount ID, and will thus
+ * try to not only set `fs_mount_id`, but `fs_mount_root` also.  `MountFds::error_for()` will also
+ * take care to set `silent` as appropriate.
+ *
+ * (Sometimes, though, we know an error is associated with a mount point, but we do not know with
+ * which one.  That is why the `fs_mount_id` field is optional.)
+ */
+pub struct MPRError {
+    io: io::Error,
+    description: String,
+    silent: bool,
+
+    fs_mount_id: Option<MountId>,
+    fs_mount_root: Option<String>,
+}
+
+/// Type alias for convenience
+pub type MPRResult<T> = Result<T, MPRError>;
+
 extern "C" {
     fn name_to_handle_at(
         dirfd: libc::c_int,
@@ -71,12 +109,105 @@ extern "C" {
     ) -> libc::c_int;
 }
 
+impl<E: ToString + Into<io::Error>> From<E> for MPRError {
+    /// Convert any stringifyable error object that can be converted to an `io::Error` to an
+    /// `MPRError`.  Note that `fs_mount_id` and `fs_mount_root` are not set, so this `MPRError`
+    /// object is not associated with any mount point.
+    /// The initial description is taken from the original error object.
+    fn from(err: E) -> Self {
+        let description = err.to_string();
+        MPRError {
+            io: err.into(),
+            description,
+            silent: false,
+
+            fs_mount_id: None,
+            fs_mount_root: None,
+        }
+    }
+}
+
+impl From<MPRError> for io::Error {
+    /// Convert an `MPRError` to an `io::Error`
+    fn from(err: MPRError) -> Self {
+        err.io
+    }
+}
+
+impl MPRError {
+    /// Override the current description
+    #[must_use]
+    pub fn set_desc(mut self, s: String) -> Self {
+        self.description = s;
+        self
+    }
+
+    /// Add a prefix to the description
+    #[must_use]
+    pub fn prefix(self, s: String) -> Self {
+        let new_desc = format!("{}: {}", s, self.description);
+        self.set_desc(new_desc)
+    }
+
+    /// To give additional information to the user (when this error is logged), add the mount ID of
+    /// the filesystem associated with this error
+    #[must_use]
+    fn set_mount_id(mut self, mount_id: MountId) -> Self {
+        self.fs_mount_id = Some(mount_id);
+        self
+    }
+
+    /// To give additional information to the user (when this error is logged), add the mount root
+    /// path for the filesystem associated with this error
+    #[must_use]
+    fn set_mount_root(mut self, mount_root: String) -> Self {
+        self.fs_mount_root = Some(mount_root);
+        self
+    }
+
+    /// Mark this error as silent (i.e. not to be logged)
+    #[must_use]
+    fn silence(mut self) -> Self {
+        self.silent = true;
+        self
+    }
+
+    fn silent(&self) -> bool {
+        self.silent
+    }
+
+    /// Return a description for logging purpose.  The result is `None` if and only if the error
+    /// has been silenced.
+    pub fn description(&self) -> Option<String> {
+        if self.silent {
+            None
+        } else {
+            let desc = match (self.fs_mount_id, &self.fs_mount_root) {
+                (None, None) => self.description.clone(),
+                (Some(id), None) => {
+                    format!("Filesystem with mount ID {}: {}", id, self.description)
+                }
+                (None, Some(root)) => {
+                    format!("Filesystem mounted on \"{}\": {}", root, self.description)
+                }
+                (Some(id), Some(root)) => format!(
+                    "Filesystem mounted on \"{}\" (mount ID: {}): {}",
+                    root, id, self.description
+                ),
+            };
+
+            Some(desc)
+        }
+    }
+}
+
 impl MountFds {
     pub fn new(mountinfo: File, mountprefix: Option<String>) -> Self {
         MountFds {
             map: Default::default(),
             mountinfo: Mutex::new(mountinfo),
             mountprefix,
+            error_logged: Default::default(),
         }
     }
 
@@ -122,6 +253,46 @@ impl MountFds {
             }
 
             None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        }
+    }
+
+    /// Generate an `MPRError` object for the given `mount_id`, and silence it if we have already
+    /// generated such an object for that `mount_id`.
+    /// (Called `..._nolookup`, because in contrast to `MountFds::error_for()`, this method will
+    /// not try to look up the respective mount root path, and so is safe to call when such a
+    /// lookup would be unwise.)
+    fn error_for_nolookup<E: ToString + Into<io::Error>>(
+        &self,
+        mount_id: MountId,
+        err: E,
+    ) -> MPRError {
+        let err = MPRError::from(err).set_mount_id(mount_id);
+
+        if self.error_logged.read().unwrap().get(&mount_id).is_some() {
+            err.silence()
+        } else {
+            self.error_logged.write().unwrap().insert(mount_id, ());
+            err
+        }
+    }
+
+    /// Call `self.error_for_nolookup()`, and if the `MPRError` object is not silenced, try to
+    /// obtain the mount root path for the given `mount_id` and add it to the error object.
+    /// (Note: DO NOT call this method from `MountFds::get_mount_root()`, because that may lead to
+    /// an infinite loop.)
+    pub fn error_for<E: ToString + Into<io::Error>>(&self, mount_id: MountId, err: E) -> MPRError {
+        let err = self.error_for_nolookup(mount_id, err);
+
+        if err.silent() {
+            // No need to add more information
+            err
+        } else {
+            // This just adds some information, so ignore errors
+            if let Ok(mount_root) = self.get_mount_root(mount_id) {
+                err.set_mount_root(mount_root)
+            } else {
+                err
+            }
         }
     }
 }
