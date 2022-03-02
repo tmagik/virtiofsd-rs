@@ -431,6 +431,9 @@ pub struct PassthroughFs {
     // Whether the statx() system call is available.
     use_statx: bool,
 
+    // When file handles are detected not to work, setting this bool disables their use
+    file_handles_disabled: AtomicBool,
+
     cfg: Config,
 }
 
@@ -479,6 +482,7 @@ impl PassthroughFs {
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
             use_statx,
+            file_handles_disabled: AtomicBool::new(false),
             cfg,
         };
 
@@ -577,6 +581,10 @@ impl PassthroughFs {
         fd: &impl AsRawFd,
         st: &StatExt,
     ) -> io::Result<Option<FileHandle>> {
+        if self.file_handles_disabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+
         let handle = match self.cfg.inode_file_handles {
             InodeFileHandlesMode::Never => {
                 // Let's make this quick, so we can skip this case below
@@ -970,8 +978,8 @@ impl FileSystem for PassthroughFs {
         let handle = self.get_file_handle_opt(&path_fd, &st)?;
 
         let file_or_handle = if let Some(h) = handle.as_ref() {
-            FileOrHandle::Handle(
-                h.to_openable(&self.mount_fds, |fd, flags| {
+            let h = h
+                .to_openable(&self.mount_fds, |fd, flags| {
                     reopen_fd_through_proc(&fd, flags, &self.proc_self_fd)
                 })
                 .map_err(|e| {
@@ -979,9 +987,36 @@ impl FileSystem for PassthroughFs {
                         error!("{}", e);
                     }
                     e.into_inner()
-                })?,
-            )
+                })?;
+
+            // Test whether this file handle is usable
+            match h.open(libc::O_PATH) {
+                Ok(_) => FileOrHandle::Handle(h),
+                Err(e) => {
+                    match self.cfg.inode_file_handles {
+                        InodeFileHandlesMode::Never => unreachable!(),
+                        InodeFileHandlesMode::Fallback => {
+                            warn!("Failed to open file handle for the root node: {}", e);
+                            warn!("File handles do not appear safe to use, disabling file handles altogether");
+                            self.file_handles_disabled.store(true, Ordering::Relaxed);
+                        }
+                        InodeFileHandlesMode::Mandatory => {
+                            error!("Failed to open file handle for the root node: {}", e);
+                            error!("Refusing to use (mandatory) file handles, as they do not appear safe to use");
+                            return Err(e);
+                        }
+                    }
+
+                    FileOrHandle::File(path_fd)
+                }
+            }
         } else {
+            if self.cfg.inode_file_handles != InodeFileHandlesMode::Never {
+                assert!(self.cfg.inode_file_handles != InodeFileHandlesMode::Mandatory);
+                warn!("Failed to generate a file handle for the root node, disabling file handles altogether");
+                self.file_handles_disabled.store(true, Ordering::Relaxed);
+            }
+
             FileOrHandle::File(path_fd)
         };
 
