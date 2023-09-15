@@ -34,3 +34,7 @@ syslog = "6.0"
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+vhost = { git = "https://github.com/rust-vmm/vhost", rev = "refs/pull/206/head" }
+vhost-user-backend = { git = "https://github.com/rust-vmm/vhost", rev = "refs/pull/206/head" }

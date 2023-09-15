@@ -587,8 +587,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vhost"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b64e816d0d49769fbfaa1494eb77cc2a3ddc526ead05c7f922cb7d64106286f"
+source = "git+https://github.com/rust-vmm/vhost?rev=refs/pull/206/head#120a04d35b5ead24ef2e2e0237ba4b53c8144cb9"
 dependencies = [
  "bitflags 2.4.1",
  "libc",
@@ -599,8 +598,7 @@ dependencies = [
 [[package]]
 name = "vhost-user-backend"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72c8c447d076ac508d78cb45664d203df7989e891656dce260a7e93d72352c9a"
+source = "git+https://github.com/rust-vmm/vhost?rev=refs/pull/206/head#120a04d35b5ead24ef2e2e0237ba4b53c8144cb9"
 dependencies = [
  "libc",
  "log",
