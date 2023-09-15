@@ -9,10 +9,11 @@ use passthrough::xattrmap::XattrMap;
 use std::collections::HashSet;
 use std::convert::{self, TryFrom, TryInto};
 use std::ffi::CString;
+use std::fs::File;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::{env, error, fmt, io, process};
 use virtiofsd::idmap::{GidMap, UidMap};
@@ -30,7 +31,7 @@ use virtio_bindings::bindings::virtio_ring::{
 };
 use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
-use virtiofsd::filesystem::FileSystem;
+use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
 use virtiofsd::passthrough::{self, CachePolicy, InodeFileHandlesMode, PassthroughFs};
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
@@ -143,7 +144,7 @@ impl<F: FileSystem + Send + Sync + 'static> Clone for VhostUserFsThread<F> {
     }
 }
 
-impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
+impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
     fn new(fs: F, thread_pool_size: usize) -> Result<Self> {
         let pool = if thread_pool_size > 0 {
             // Test that unshare(CLONE_FS) works, it will be called for each thread.
@@ -397,19 +398,24 @@ impl Default for VirtioFsConfig {
 
 unsafe impl ByteValued for VirtioFsConfig {}
 
-struct VhostUserFsBackend<F: FileSystem + Send + Sync + 'static> {
-    thread: RwLock<VhostUserFsThread<F>>,
+struct VhostUserFsBackend<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> {
+    thread: Arc<RwLock<VhostUserFsThread<F>>>,
+    migration_thread: Mutex<Option<std::thread::JoinHandle<std::result::Result<(), ()>>>>,
     tag: Option<String>,
 }
 
-impl<F: FileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
+impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
     fn new(fs: F, thread_pool_size: usize, tag: Option<String>) -> Result<Self> {
-        let thread = RwLock::new(VhostUserFsThread::new(fs, thread_pool_size)?);
-        Ok(VhostUserFsBackend { thread, tag })
+        let thread = VhostUserFsThread::new(fs, thread_pool_size)?;
+        Ok(VhostUserFsBackend {
+            thread: Arc::new(RwLock::new(thread)),
+            migration_thread: Default::default(),
+            tag,
+        })
     }
 }
 
-impl<F: FileSystem + Send + Sync + 'static>
+impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static>
     VhostUserBackend<VringMutex<VHostMemoryAtomic>, AtomicBitmapMmap> for VhostUserFsBackend<F>
 {
     fn num_queues(&self) -> usize {
@@ -434,7 +440,8 @@ impl<F: FileSystem + Send + Sync + 'static>
             | VhostUserProtocolFeatures::SLAVE_SEND_FD
             | VhostUserProtocolFeatures::REPLY_ACK
             | VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS
-            | VhostUserProtocolFeatures::LOG_SHMFD;
+            | VhostUserProtocolFeatures::LOG_SHMFD
+            | VhostUserProtocolFeatures::DEVICE_STATE;
 
         if self.tag.is_some() {
             protocol_features |= VhostUserProtocolFeatures::CONFIG;
@@ -476,6 +483,22 @@ impl<F: FileSystem + Send + Sync + 'static>
         result
     }
 
+    fn acked_features(&self, features: u64) {
+        if features & VhostUserVirtioFeatures::LOG_ALL.bits() != 0 {
+            // F_LOG_ALL set: Prepare for migration
+            if let Err(err) = self.thread.read().unwrap().server.prepare_serialization() {
+                error!("Failed to prepare for migration: {}", err);
+            }
+        } else {
+            // F_LOG_ALL cleared: Migration cancelled, if any was ongoing
+            // TODO: Do we know for sure that on successful migration, this happens after
+            // `set_device_state_fd()`'s thread has been joined in `check_device_state()`, i.e. all
+            // state has been sent to the front-end?  We must not destroy our state when the
+            // front-end will still want it.
+            self.thread.read().unwrap().server.cancel_migration();
+        }
+    }
+
     fn set_event_idx(&self, enabled: bool) {
         self.thread.write().unwrap().event_idx = enabled;
     }
@@ -511,6 +534,64 @@ impl<F: FileSystem + Send + Sync + 'static>
 
     fn set_slave_req_fd(&self, vu_req: Slave) {
         self.thread.write().unwrap().vu_req = Some(vu_req);
+    }
+
+    fn set_device_state_fd(
+        &self,
+        direction: VhostTransferStateDirection,
+        phase: VhostTransferStatePhase,
+        file: File,
+    ) -> io::Result<Option<File>> {
+        if phase != VhostTransferStatePhase::STOPPED {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("Transfer in phase {:?} is not supported", phase),
+            ));
+        }
+
+        let thread = Arc::clone(&self.thread);
+        let join_handle = match direction {
+            VhostTransferStateDirection::SAVE => std::thread::spawn(move || {
+                if let Err(err) = thread.read().unwrap().server.serialize(file) {
+                    error!("Failed to save state: {}", err);
+                    return Err(());
+                }
+
+                Ok(())
+            }),
+
+            VhostTransferStateDirection::LOAD => std::thread::spawn(move || {
+                if let Err(err) = thread.read().unwrap().server.deserialize_and_apply(file) {
+                    error!("Failed to load state: {}", err);
+                    return Err(());
+                }
+
+                Ok(())
+            }),
+
+            VhostTransferStateDirection::MAX => unreachable!(),
+        };
+
+        *self.migration_thread.lock().unwrap() = Some(join_handle);
+
+        Ok(None)
+    }
+
+    fn check_device_state(&self) -> std::result::Result<(), ()> {
+        if let Some(migration_thread) = self.migration_thread.lock().unwrap().take() {
+            match migration_thread.join() {
+                Ok(x) => x,
+                Err(_) => {
+                    error!("Failed to join the migration thread");
+                    Err(())
+                }
+            }
+        } else {
+            // `check_device_state()` must follow a successful `set_device_state_fd()`, so this is
+            // a protocol violation
+            error!("Front-end attempts to check migration state, but no migration has been done");
+            Err(())
+        }
     }
 }
 
