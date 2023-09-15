@@ -587,8 +587,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vhost"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "289adfce099c71f8310f895932ccd978f352ca494ea47496dbe20d4241888b82"
+source = "git+https://gitlab.com/virtiofsd-live-migration/vhost.git?branch=github-prs#64c7f85987a58e1ff024554f2dfbb731ed5140e4"
 dependencies = [
  "bitflags 2.4.1",
  "libc",
@@ -599,8 +598,7 @@ dependencies = [
 [[package]]
 name = "vhost-user-backend"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61255322e3ebe93fb77d9f6d99577eca7089bbea4174076c5353a8024a463061"
+source = "git+https://gitlab.com/virtiofsd-live-migration/vhost.git?branch=github-prs#64c7f85987a58e1ff024554f2dfbb731ed5140e4"
 dependencies = [
  "libc",
  "log",
@@ -653,8 +651,7 @@ dependencies = [
 [[package]]
 name = "vm-memory"
 version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5376c9ee5ebe2103a310d8241936cfb93c946734b0479a4fa5bdf7a64abbacd8"
+source = "git+https://github.com/rust-vmm/vm-memory?rev=refs/pull/264/head#aba5b0c8a6667798998201b0a5445d0b1a6ad978"
 dependencies = [
  "arc-swap",
  "bitflags 2.4.1",

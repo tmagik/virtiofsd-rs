@@ -27,10 +27,15 @@ clap = { version = "4", features = ["derive"] }
 vhost-user-backend = "0.11.0"
 vhost = "0.9.0"
 virtio-bindings = { version = "0.2.1", features = ["virtio-v5_0_0"] }
-vm-memory = { version = "0.13.1", features = ["backend-mmap", "backend-atomic"] }
+vm-memory = { version = "0.13.1", features = ["backend-mmap", "backend-atomic", "backend-bitmap", "backend-bitmap-mmap"] }
 virtio-queue = "0.10.0"
 vmm-sys-util = "0.11.1"
 syslog = "6.0"
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+vm-memory = { git = "https://github.com/rust-vmm/vm-memory", rev = "refs/pull/264/head" }
+vhost = { git = "https://gitlab.com/virtiofsd-live-migration/vhost.git", branch = "github-prs" }
+vhost-user-backend = { git = "https://gitlab.com/virtiofsd-live-migration/vhost.git", branch = "github-prs" }
