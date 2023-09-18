@@ -37,6 +37,7 @@ use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::server::Server;
 use virtiofsd::util::write_pid_file;
 use virtiofsd::{limits, oslib, Error as VhostUserFsError};
+use vm_memory::bitmap::AtomicBitmapMmap;
 use vm_memory::{
     ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap, Le32,
 };
@@ -50,6 +51,9 @@ const REQUEST_QUEUES: u32 = 1;
 // Since VIRTIO_FS_F_NOTIFICATION is not advertised we do not have a
 // notification queue.
 const NUM_QUEUES: usize = REQUEST_QUEUES as usize + 1;
+
+type VHostMemory = GuestMemoryMmap<AtomicBitmapMmap>;
+type VHostMemoryAtomic = GuestMemoryAtomic<VHostMemory>;
 
 // The guest queued an available buffer for the high priority queue.
 const HIPRIO_QUEUE_EVENT: u16 = 0;
@@ -117,7 +121,7 @@ impl convert::From<Error> for io::Error {
 }
 
 struct VhostUserFsThread<F: FileSystem + Send + Sync + 'static> {
-    mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
+    mem: Option<VHostMemoryAtomic>,
     kill_evt: EventFd,
     server: Arc<Server<F>>,
     // handle request from slave to master
@@ -179,7 +183,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
     }
 
     fn return_descriptor(
-        vring_state: &mut VringState,
+        vring_state: &mut VringState<VHostMemoryAtomic>,
         head_index: u16,
         event_idx: bool,
         len: usize,
@@ -210,7 +214,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
         }
     }
 
-    fn process_queue_pool(&self, vring: VringMutex) -> Result<bool> {
+    fn process_queue_pool(&self, vring: VringMutex<VHostMemoryAtomic>) -> Result<bool> {
         let mut used_any = false;
         let atomic_mem = match &self.mem {
             Some(m) => m,
@@ -257,7 +261,10 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
         Ok(used_any)
     }
 
-    fn process_queue_serial(&self, vring_state: &mut VringState) -> Result<bool> {
+    fn process_queue_serial(
+        &self,
+        vring_state: &mut VringState<VHostMemoryAtomic>,
+    ) -> Result<bool> {
         let mut used_any = false;
         let mem = match &self.mem {
             Some(m) => m.memory(),
@@ -265,7 +272,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
         };
         let mut vu_req = self.vu_req.clone();
 
-        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>> = vring_state
+        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<VHostMemory>>> = vring_state
             .get_queue_mut()
             .iter(mem.clone())
             .map_err(|_| Error::IterateQueue)?
@@ -298,7 +305,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
     fn handle_event_pool(
         &self,
         device_event: u16,
-        vrings: &[VringMutex],
+        vrings: &[VringMutex<VHostMemoryAtomic>],
     ) -> VhostUserBackendResult<bool> {
         let idx = match device_event {
             HIPRIO_QUEUE_EVENT => {
@@ -335,7 +342,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
     fn handle_event_serial(
         &self,
         device_event: u16,
-        vrings: &[VringMutex],
+        vrings: &[VringMutex<VHostMemoryAtomic>],
     ) -> VhostUserBackendResult<bool> {
         let mut vring_state = match device_event {
             HIPRIO_QUEUE_EVENT => {
@@ -402,7 +409,9 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
     }
 }
 
-impl<F: FileSystem + Send + Sync + 'static> VhostUserBackend<VringMutex> for VhostUserFsBackend<F> {
+impl<F: FileSystem + Send + Sync + 'static>
+    VhostUserBackend<VringMutex<VHostMemoryAtomic>, AtomicBitmapMmap> for VhostUserFsBackend<F>
+{
     fn num_queues(&self) -> usize {
         NUM_QUEUES
     }
@@ -416,6 +425,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserBackend<VringMutex> for Vho
             | 1 << VIRTIO_RING_F_INDIRECT_DESC
             | 1 << VIRTIO_RING_F_EVENT_IDX
             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
+            | VhostUserVirtioFeatures::LOG_ALL.bits()
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
@@ -423,7 +433,8 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserBackend<VringMutex> for Vho
             | VhostUserProtocolFeatures::SLAVE_REQ
             | VhostUserProtocolFeatures::SLAVE_SEND_FD
             | VhostUserProtocolFeatures::REPLY_ACK
-            | VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS;
+            | VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS
+            | VhostUserProtocolFeatures::LOG_SHMFD;
 
         if self.tag.is_some() {
             protocol_features |= VhostUserProtocolFeatures::CONFIG;
@@ -469,7 +480,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserBackend<VringMutex> for Vho
         self.thread.write().unwrap().event_idx = enabled;
     }
 
-    fn update_memory(&self, mem: GuestMemoryAtomic<GuestMemoryMmap>) -> VhostUserBackendResult<()> {
+    fn update_memory(&self, mem: VHostMemoryAtomic) -> VhostUserBackendResult<()> {
         self.thread.write().unwrap().mem = Some(mem);
         Ok(())
     }
@@ -478,7 +489,7 @@ impl<F: FileSystem + Send + Sync + 'static> VhostUserBackend<VringMutex> for Vho
         &self,
         device_event: u16,
         evset: EventSet,
-        vrings: &[VringMutex],
+        vrings: &[VringMutex<VHostMemoryAtomic>],
         _thread_id: usize,
     ) -> VhostUserBackendResult<bool> {
         if evset != EventSet::IN {
