@@ -467,3 +467,26 @@ pub fn dropsupgroups() -> io::Result<()> {
     check_retval(unsafe { libc::setgroups(0, std::ptr::null()) })?;
     Ok(())
 }
+
+pub fn renameat2(
+    old_dir: &impl AsRawFd,
+    old_filename: &CStr,
+    new_dir: &impl AsRawFd,
+    new_filename: &CStr,
+    flags: libc::c_int,
+) -> io::Result<()> {
+    // Safe because this doesn't modify any memory and we check the return value.
+    // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands and
+    // we have glibc 2.28.
+    check_retval(unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            old_dir.as_raw_fd(),
+            old_filename.as_ptr(),
+            new_dir.as_raw_fd(),
+            new_filename.as_ptr(),
+            flags,
+        )
+    })?;
+    Ok(())
+}

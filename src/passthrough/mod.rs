@@ -17,7 +17,10 @@ use crate::filesystem::{
     SecContext, SetattrValid, SetxattrFlags, ZeroCopyReader, ZeroCopyWriter,
 };
 use crate::passthrough::credentials::{drop_effective_cap, UnixCredentials};
-use crate::passthrough::inode_store::{Inode, InodeData, InodeFile, InodeIds, InodeStore};
+use crate::passthrough::inode_store::{
+    Inode, InodeData, InodeFile, InodeIds, InodeMigrationInfo, InodeStore, RwLockInodeStoreHelpers,
+    StrongInodeReference,
+};
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
 use crate::{fuse, oslib};
@@ -34,17 +37,19 @@ use std::mem::MaybeUninit;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use xattrmap::{AppliedRule, XattrMap};
 
 const EMPTY_CSTR: &[u8] = b"\0";
 
-type Handle = u64;
+pub type Handle = u64;
 
-struct HandleData {
+pub struct HandleData {
     inode: Inode,
     file: RwLock<File>,
+    flags: i32,
 }
 
 struct ScopedWorkingDirectory {
@@ -301,7 +306,7 @@ pub struct PassthroughFs {
     // the `O_PATH` option so they cannot be used for reading or writing any data. See the
     // documentation of the `O_PATH` flag in `open(2)` for more details on what one can and cannot
     // do with an fd opened with this flag.
-    inodes: RwLock<InodeStore>,
+    inodes: Arc<RwLock<InodeStore>>,
     next_inode: AtomicU64,
 
     // File descriptors for open files and directories. Unlike the fds in `inodes`, these _can_ be
@@ -340,7 +345,13 @@ pub struct PassthroughFs {
     // Whether the guest kernel supports the supplementary group extension.
     sup_group_extension: AtomicBool,
 
+    // Whether we are preparing for path-based migration and need to track path names changes to
+    // inodes.
+    track_path_names: AtomicBool,
+
     cfg: Config,
+
+    serialization_prepare_thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
 }
 
 impl PassthroughFs {
@@ -377,7 +388,7 @@ impl PassthroughFs {
         };
 
         let mut fs = PassthroughFs {
-            inodes: RwLock::new(Default::default()),
+            inodes: Arc::new(RwLock::new(Default::default())),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(0),
@@ -389,7 +400,9 @@ impl PassthroughFs {
             posix_acl: AtomicBool::new(false),
             sup_group_extension: AtomicBool::new(false),
             os_facts: oslib::OsFacts::new(),
+            track_path_names: AtomicBool::new(false),
             cfg,
+            serialization_prepare_thread: Mutex::new(None),
         };
 
         // Check to see if the client remapped "security.capability", if so,
@@ -631,38 +644,37 @@ impl PassthroughFs {
         Ok(())
     }
 
-    fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
-        let p = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&parent)
-            .map(Arc::clone)
-            .ok_or_else(ebadf)?;
-
-        let p_file = p.get_file()?;
-
-        let path_fd = {
-            let fd = self.open_relative_to(&p_file, name, libc::O_PATH, None)?;
+    /// Try to look up an inode by its `name` relative to the given `parent` inode.  If the inode
+    /// is registered in our inode store (`self.inodes`), return a strong reference to it.
+    /// Otherwise, return `None` instead.
+    /// Along with the inode (or `None`), return information gathered along the way: An `O_PATH`
+    /// file to the inode, stat information, and optionally a file handle if virtiofsd has been
+    /// configured to use file handles.
+    /// Return an error if the parent node cannot be opened, the given inode cannot be found on the
+    /// filesystem, or generating the Stat information or file handle fails.
+    fn try_lookup_implementation(
+        &self,
+        parent: &StrongInodeReference,
+        name: &CStr,
+    ) -> io::Result<(
+        Option<StrongInodeReference>,
+        File,
+        StatExt,
+        Option<FileHandle>,
+    )> {
+        let parent_file = parent.get().get_file()?;
+        let inode_fd = {
+            let fd = self.open_relative_to(&parent_file, name, libc::O_PATH, None)?;
             // Safe because we just opened this fd.
             unsafe { File::from_raw_fd(fd) }
         };
 
-        let st = statx(&path_fd, None)?;
+        let st = statx(&inode_fd, None)?;
 
         // Note that this will always be `None` if `cfg.inode_file_handles` is `Never`, but we only
         // really need the handle when we do not have an `O_PATH` fd open for every inode.  So if
         // `cfg.inode_file_handles` is `Never`, we do not need it anyway.
-        let handle = self.get_file_handle_opt(&path_fd, &st)?;
-
-        let mut attr_flags: u32 = 0;
-
-        if st.st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && self.announce_submounts.load(Ordering::Relaxed)
-            && (st.st.st_dev != p.ids.dev || st.mnt_id != p.ids.mnt_id)
-        {
-            attr_flags |= fuse::ATTR_SUBMOUNT;
-        }
+        let handle = self.get_file_handle_opt(&inode_fd, &st)?;
 
         let ids = InodeIds {
             ino: st.st.st_ino,
@@ -670,94 +682,87 @@ impl PassthroughFs {
             mnt_id: st.mnt_id,
         };
 
-        let existing_inode = Self::claim_inode(&self.inodes.read().unwrap(), handle.as_ref(), &ids);
+        Ok((
+            self.inodes.claim_inode(handle.as_ref(), &ids).ok(),
+            inode_fd,
+            st,
+            handle,
+        ))
+    }
 
-        let inode = if let Some(inode) = existing_inode {
+    /// Try to look up an inode by its `name` relative to the given `parent` inode.  If the inode
+    /// is registered in our inode store (`self.inodes`), return a strong reference to it.
+    /// Otherwise, return `None`.
+    /// Return an error if the parent node cannot be opened, the given inode cannot be found on the
+    /// filesystem, or generating the Stat information or file handle fails.
+    fn try_lookup(
+        &self,
+        parent: &StrongInodeReference,
+        name: &CStr,
+    ) -> io::Result<Option<StrongInodeReference>> {
+        self.try_lookup_implementation(parent, name)
+            .map(|result| result.0)
+    }
+
+    fn do_lookup(&self, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        let parent = self.inodes.get_strong(&parent).map_err(|_| ebadf())?;
+        let parent_data = parent.get();
+
+        let (inode, inode_fd, st, handle) = self.try_lookup_implementation(&parent, name)?;
+
+        let mut attr_flags: u32 = 0;
+
+        if st.st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && self.announce_submounts.load(Ordering::Relaxed)
+            && (st.st.st_dev != parent_data.ids.dev || st.mnt_id != parent_data.ids.mnt_id)
+        {
+            attr_flags |= fuse::ATTR_SUBMOUNT;
+        }
+
+        let inode = if let Some(inode) = inode {
             inode
         } else {
             let file_or_handle = if let Some(h) = handle.as_ref() {
                 FileOrHandle::Handle(self.make_file_handle_openable(h)?)
             } else {
-                FileOrHandle::File(path_fd)
+                FileOrHandle::File(inode_fd)
             };
 
-            // There is a possible race here where two (or more) threads end up creating an inode
-            // ID.  However, only the one in the thread that locks `self.inodes` first will be used
-            // and the others are wasted.
-            let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
-            let mut inodes = self.inodes.write().unwrap();
+            // If we are preparing for migration, every node should have its migration info set
+            // (except for the root node, which is not handled here anyway).  Add this info for new
+            // nodes if necessary.
+            let mig_info = self
+                .track_path_names
+                .load(Ordering::Relaxed)
+                .then(|| InodeMigrationInfo::new(parent, name))
+                .transpose()?;
 
-            if let Some(inode) = Self::claim_inode(&inodes, handle.as_ref(), &ids) {
-                // An inode was added concurrently while we did not hold a lock on `self.inodes`, so
-                // we use that instead.  `file_or_handle` will be dropped.
-                inode
-            } else {
-                inodes.insert(Arc::new(InodeData {
-                    inode,
-                    file_or_handle,
-                    refcount: AtomicU64::new(1),
-                    ids,
-                    mode: st.st.st_mode,
-                }));
+            let inode_data = InodeData {
+                inode: self.next_inode.fetch_add(1, Ordering::Relaxed),
+                file_or_handle,
+                refcount: AtomicU64::new(1),
+                ids: InodeIds {
+                    ino: st.st.st_ino,
+                    dev: st.st.st_dev,
+                    mnt_id: st.mnt_id,
+                },
+                mode: st.st.st_mode,
+                migration_info: Mutex::new(mig_info),
+            };
 
-                inode
-            }
+            self.inodes.new_inode(inode_data)
         };
 
         Ok(Entry {
-            inode,
+            // Safe when the guest tracks refcounts correctly (otherwise this inode will be
+            // leaked).  unwrap() is fine because this strong reference will not be empty.
+            inode: unsafe { inode.leak().unwrap() },
             generation: 0,
             attr: st.st,
             attr_flags,
             attr_timeout: self.cfg.attr_timeout,
             entry_timeout: self.cfg.entry_timeout,
         })
-    }
-
-    /// Attempts to get an inode from `inodes` and increment its refcount.  Returns the inode
-    /// number on success and `None` on failure.  Reasons for failure can be that the inode isn't
-    /// in the map or that the refcount is zero.  This function will never increment a refcount
-    /// that's already zero.
-    fn claim_inode(
-        inodes: &InodeStore,
-        handle: Option<&FileHandle>,
-        ids: &InodeIds,
-    ) -> Option<Inode> {
-        let data = handle.and_then(|h| inodes.get_by_handle(h)).or_else(|| {
-            inodes.get_by_ids(ids).filter(|data| {
-                // When we have to fall back to looking up an inode by its inode ID, ensure
-                // that we hit an entry that has a valid file descriptor.  Having an FD
-                // open means that the inode cannot really be deleted until the FD is
-                // closed, so that the inode ID remains valid until we evict the
-                // `InodeData`.  With no FD open (and just a file handle), the inode can be
-                // deleted while we still have our `InodeData`, and so the inode ID may be
-                // reused by a completely different new inode.  Such inodes must be looked
-                // up by file handle, because this handle contains a generation ID to
-                // differentiate between the old and the new inode.
-                matches!(data.file_or_handle, FileOrHandle::File(_))
-            })
-        });
-        if let Some(data) = data {
-            // We use a CAS loop instead of `fetch_add()`, because we must never increment the
-            // refcount from zero to one.
-            let mut n = data.refcount.load(Ordering::Relaxed);
-            loop {
-                if n == 0 {
-                    return None;
-                }
-
-                match data.refcount.compare_exchange_weak(
-                    n,
-                    n + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return Some(data.inode),
-                    Err(old) => n = old,
-                }
-            }
-        }
-        None
     }
 
     fn do_open(
@@ -792,7 +797,11 @@ impl PassthroughFs {
         }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let data = HandleData { inode, file };
+        let data = HandleData {
+            inode,
+            file,
+            flags: flags as i32 & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+        };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
 
@@ -1078,9 +1087,74 @@ impl PassthroughFs {
             Err(res_err)
         }
     }
+
+    pub fn open_root_node(&self) -> io::Result<()> {
+        // We use `O_PATH` because we just want this for traversing the directory tree
+        // and not for actually reading the contents. We don't use `open_relative_to()`
+        // here because we are not opening a guest-provided pathname. Also, `self.cfg.root_dir`
+        // is an absolute pathname, thus not relative to CWD, so we will not be able to open it
+        // if "/" didn't change (e.g., chroot or pivot_root)
+        let path_fd = openat(
+            &libc::AT_FDCWD,
+            self.cfg.root_dir.as_str(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+
+        let st = statx(&path_fd, None)?;
+        let handle = self.get_file_handle_opt(&path_fd, &st)?;
+
+        let file_or_handle = if let Some(h) = handle.as_ref() {
+            FileOrHandle::Handle(self.make_file_handle_openable(h)?)
+        } else {
+            FileOrHandle::File(path_fd)
+        };
+
+        // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
+        let inode = InodeData {
+            inode: fuse::ROOT_ID,
+            file_or_handle,
+            refcount: AtomicU64::new(2),
+            ids: InodeIds {
+                ino: st.st.st_ino,
+                dev: st.st.st_dev,
+                mnt_id: st.mnt_id,
+            },
+            mode: st.st.st_mode,
+            migration_info: Mutex::new(None),
+        };
+
+        let mut inodes = self.inodes.write().unwrap();
+        if inodes.get(&inode.inode).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "Root node opened twice",
+            ));
+        }
+        inodes.insert(Arc::new(inode));
+
+        Ok(())
+    }
+
+    /// After renaming an inode, update its path information (the migration info, i.e. parent node
+    /// reference and filename).  `parent` and `filename` refer to the inode's new location.
+    fn update_inode_migration_info(
+        &self,
+        parent: StrongInodeReference,
+        filename: &CStr,
+    ) -> io::Result<()> {
+        // We only need to update the node's migration info if we have it in our store
+        if let Some(inode) = self.try_lookup(&parent, filename)? {
+            let mut info_locked = inode.get().migration_info.lock().unwrap();
+            // Unconditionally clear any potentially existing path, because it will be outdated
+            info_locked.take();
+            *info_locked = Some(InodeMigrationInfo::new(parent, filename)?);
+        }
+
+        Ok(())
+    }
 }
 
-fn forget_one(inodes: &mut InodeStore, inode: Inode, count: u64) {
+pub fn forget_one(inodes: &mut InodeStore, inode: Inode, count: u64) {
     if let Some(data) = inodes.get(&inode) {
         // Acquiring the write lock on the inode map prevents new lookups from incrementing the
         // refcount but there is the possibility that a previous lookup already acquired a
@@ -1123,40 +1197,7 @@ impl FileSystem for PassthroughFs {
     type DirIter = ReadDir<Vec<u8>>;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        // We use `O_PATH` because we just want this for traversing the directory tree
-        // and not for actually reading the contents. We don't use `open_relative_to()`
-        // here because we are not opening a guest-provided pathname. Also, `self.cfg.root_dir`
-        // is an absolute pathname, thus not relative to CWD, so we will not be able to open it
-        // if "/" didn't change (e.g., chroot or pivot_root)
-        let path_fd = openat(
-            &libc::AT_FDCWD,
-            self.cfg.root_dir.as_str(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )?;
-
-        let st = statx(&path_fd, None)?;
-        let handle = self.get_file_handle_opt(&path_fd, &st)?;
-
-        let file_or_handle = if let Some(h) = handle.as_ref() {
-            FileOrHandle::Handle(self.make_file_handle_openable(h)?)
-        } else {
-            FileOrHandle::File(path_fd)
-        };
-
-        let mut inodes = self.inodes.write().unwrap();
-
-        // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
-        inodes.insert(Arc::new(InodeData {
-            inode: fuse::ROOT_ID,
-            file_or_handle,
-            refcount: AtomicU64::new(2),
-            ids: InodeIds {
-                ino: st.st.st_ino,
-                dev: st.st.st_dev,
-                mnt_id: st.mnt_id,
-            },
-            mode: st.st.st_mode,
-        }));
+        self.open_root_node()?;
 
         let mut opts = if self.cfg.readdirplus {
             FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO
@@ -1436,12 +1477,14 @@ impl FileSystem for PassthroughFs {
                 // Safe because we just opened this fd.
                 let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
 
+                warn!("Looking up {}/{:?}", parent, name);
                 let entry = self.do_lookup(parent, name)?;
 
                 let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 let data = HandleData {
                     inode: entry.inode,
                     file,
+                    flags: flags as i32 & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
                 };
 
                 self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -1744,35 +1787,22 @@ impl FileSystem for PassthroughFs {
             .get(&olddir)
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
-        let new_inode = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&newdir)
-            .map(Arc::clone)
-            .ok_or_else(ebadf)?;
+        let new_inode = self.inodes.get_strong(&newdir).map_err(|_| ebadf())?;
 
         let old_file = old_inode.get_file()?;
-        let new_file = new_inode.get_file()?;
+        let new_file = new_inode.get().get_file()?;
 
-        // Safe because this doesn't modify any memory and we check the return value.
-        // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
-        // and we have glibc 2.28.
-        let res = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                old_file.as_raw_fd(),
-                oldname.as_ptr(),
-                new_file.as_raw_fd(),
-                newname.as_ptr(),
-                flags,
-            )
-        };
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        oslib::renameat2(&old_file, oldname, &new_file, newname, flags as libc::c_int)?;
+
+        if self.track_path_names.load(Ordering::Relaxed) {
+            // When preparing for migration, we must keep inode paths (represented as filename and
+            // parent node) up-to-date, so when a node is renamed, we must update that info.
+            if let Err(err) = self.update_inode_migration_info(new_inode, newname) {
+                warn!("Failed to update renamed file's ({oldname:?} -> {newname:?}) migration info, the migration destination may be unable to find it: {err}");
+            }
         }
+
+        Ok(())
     }
 
     fn mknod(
