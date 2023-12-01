@@ -1,12 +1,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE-BSD-3-Clause file.
 
+use crate::passthrough::device_state::PreserializedInodeRepresentation;
 use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
 use crate::passthrough::forget_one;
 use crate::passthrough::stat::MountId;
 use crate::passthrough::util::{ebadf, is_safe_inode, reopen_fd_through_proc};
 use std::collections::{btree_map, BTreeMap};
-use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -20,11 +20,6 @@ pub struct InodeIds {
     pub ino: libc::ino64_t,
     pub dev: libc::dev_t,
     pub mnt_id: MountId,
-}
-
-pub struct InodeMigrationInfo {
-    pub parent_ref: StrongInodeReference,
-    pub name: String,
 }
 
 pub struct StrongInodeReference {
@@ -48,8 +43,10 @@ pub struct InodeData {
     // File type and mode
     pub mode: u32,
 
-    // Used during migration
-    pub migration_info: Mutex<Option<InodeMigrationInfo>>,
+    // Constructed in the `prepare_serialization` phase of migration, and must be set on all inodes
+    // when we are actually going to serialize our internal state to send it to the migration
+    // destination
+    pub migration_info: Mutex<Option<PreserializedInodeRepresentation>>,
 }
 
 /**
@@ -395,21 +392,5 @@ impl Drop for StrongInodeReference {
             let mut inodes = self.inode_store.as_ref().unwrap().write().unwrap();
             forget_one(&mut inodes, inode_data.inode, 1);
         }
-    }
-}
-
-impl InodeMigrationInfo {
-    pub fn new(parent_ref: StrongInodeReference, filename: &CStr) -> io::Result<Self> {
-        let utf8_name = filename.to_str().map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("Cannot convert filename into UTF-8: {filename:?}: {err}"),
-            )
-        })?;
-
-        Ok(InodeMigrationInfo {
-            parent_ref,
-            name: utf8_name.to_string(),
-        })
     }
 }

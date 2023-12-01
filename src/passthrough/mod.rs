@@ -17,8 +17,11 @@ use crate::filesystem::{
     SecContext, SetattrValid, SetxattrFlags, ZeroCopyReader, ZeroCopyWriter,
 };
 use crate::passthrough::credentials::{drop_effective_cap, UnixCredentials};
+use crate::passthrough::device_state::{
+    PreserializedHandleRepresentation, PreserializedInodeRepresentation,
+};
 use crate::passthrough::inode_store::{
-    Inode, InodeData, InodeFile, InodeIds, InodeMigrationInfo, InodeStore, RwLockInodeStoreHelpers,
+    Inode, InodeData, InodeFile, InodeIds, InodeStore, RwLockInodeStoreHelpers,
     StrongInodeReference,
 };
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
@@ -49,7 +52,11 @@ pub type Handle = u64;
 pub struct HandleData {
     inode: Inode,
     file: RwLock<File>,
-    flags: i32,
+
+    // On migration, must be set when we serialize our internal state to send it to the
+    // destination.  As long as `PreserializedHandleRepresentation::new()` is cheap, we may as well
+    // keep it always set.
+    migration_info: PreserializedHandleRepresentation,
 }
 
 struct ScopedWorkingDirectory {
@@ -345,9 +352,9 @@ pub struct PassthroughFs {
     // Whether the guest kernel supports the supplementary group extension.
     sup_group_extension: AtomicBool,
 
-    // Whether we are preparing for path-based migration and need to track path names changes to
-    // inodes.
-    track_path_names: AtomicBool,
+    // Whether we are preparing for migration and need to track changes to inodes like renames.  We
+    // should then also make sure newly created inodes immediately have their migration info set.
+    track_migration_info: AtomicBool,
 
     cfg: Config,
 
@@ -400,7 +407,7 @@ impl PassthroughFs {
             posix_acl: AtomicBool::new(false),
             sup_group_extension: AtomicBool::new(false),
             os_facts: oslib::OsFacts::new(),
-            track_path_names: AtomicBool::new(false),
+            track_migration_info: AtomicBool::new(false),
             cfg,
             serialization_prepare_thread: Mutex::new(None),
         };
@@ -732,9 +739,9 @@ impl PassthroughFs {
             // (except for the root node, which is not handled here anyway).  Add this info for new
             // nodes if necessary.
             let mig_info = self
-                .track_path_names
+                .track_migration_info
                 .load(Ordering::Relaxed)
-                .then(|| InodeMigrationInfo::new(parent, name))
+                .then(|| PreserializedInodeRepresentation::new(parent, name))
                 .transpose()?;
 
             let inode_data = InodeData {
@@ -800,7 +807,7 @@ impl PassthroughFs {
         let data = HandleData {
             inode,
             file,
-            flags: flags as i32 & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+            migration_info: PreserializedHandleRepresentation::new(flags as i32),
         };
 
         self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -1147,7 +1154,7 @@ impl PassthroughFs {
             let mut info_locked = inode.get().migration_info.lock().unwrap();
             // Unconditionally clear any potentially existing path, because it will be outdated
             info_locked.take();
-            *info_locked = Some(InodeMigrationInfo::new(parent, filename)?);
+            *info_locked = Some(PreserializedInodeRepresentation::new(parent, filename)?);
         }
 
         Ok(())
@@ -1484,7 +1491,7 @@ impl FileSystem for PassthroughFs {
                 let data = HandleData {
                     inode: entry.inode,
                     file,
-                    flags: flags as i32 & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+                    migration_info: PreserializedHandleRepresentation::new(flags as i32),
                 };
 
                 self.handles.write().unwrap().insert(handle, Arc::new(data));
@@ -1794,11 +1801,14 @@ impl FileSystem for PassthroughFs {
 
         oslib::renameat2(&old_file, oldname, &new_file, newname, flags as libc::c_int)?;
 
-        if self.track_path_names.load(Ordering::Relaxed) {
-            // When preparing for migration, we must keep inode paths (represented as filename and
-            // parent node) up-to-date, so when a node is renamed, we must update that info.
+        if self.track_migration_info.load(Ordering::Relaxed) {
+            // When preparing for migration, we need to tell the migration code that this node has
+            // been renamed, which might need to be recleved in the migration info
             if let Err(err) = self.update_inode_migration_info(new_inode, newname) {
-                warn!("Failed to update renamed file's ({oldname:?} -> {newname:?}) migration info, the migration destination may be unable to find it: {err}");
+                warn!(
+                    "Failed to update renamed file's ({oldname:?} -> {newname:?}) migration info, \
+                    the migration destination may be unable to find it: {err}",
+                );
             }
         }
 
