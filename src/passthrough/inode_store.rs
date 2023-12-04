@@ -1,16 +1,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE-BSD-3-Clause file.
 
+use crate::passthrough::device_state::preserialization::InodeMigrationInfo;
 use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
 use crate::passthrough::forget_one;
 use crate::passthrough::stat::MountId;
 use crate::passthrough::util::{ebadf, is_safe_inode, reopen_fd_through_proc};
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub type Inode = u64;
 
@@ -45,6 +46,11 @@ pub struct InodeData {
 
     // File type and mode
     pub mode: u32,
+
+    // Constructed in the `prepare_serialization` phase of migration, and must be set on all inodes
+    // when we are actually going to serialize our internal state to send it to the migration
+    // destination
+    pub(super) migration_info: Mutex<Option<InodeMigrationInfo>>,
 }
 
 /**
@@ -149,6 +155,12 @@ impl InodeStore {
         self.by_ids.clear();
     }
 
+    pub fn clear_migration_info(&self) {
+        for inode in self.data.values() {
+            inode.migration_info.lock().unwrap().take();
+        }
+    }
+
     pub fn get(&self, inode: &Inode) -> Option<&Arc<InodeData>> {
         self.data.get(inode)
     }
@@ -168,6 +180,10 @@ impl InodeStore {
 
     pub fn inode_by_handle(&self, handle: &FileHandle) -> Option<&Inode> {
         self.by_handle.get(handle)
+    }
+
+    pub fn iter(&self) -> btree_map::Values<'_, Inode, Arc<InodeData>> {
+        self.data.values()
     }
 
     /// Helper for Arc<RwLock<InodeData>>::claim_inode(): Find an inode in the inode store, and
