@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub type Inode = u64;
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct InodeIds {
     pub ino: libc::ino64_t,
     pub dev: libc::dev_t,
