@@ -4,9 +4,10 @@
 use crate::passthrough::device_state::preserialization::{InodeLocation, InodeMigrationInfo};
 use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
 use crate::passthrough::stat::MountId;
-use crate::passthrough::util::{ebadf, is_safe_inode, reopen_fd_through_proc};
+use crate::passthrough::util::{ebadf, get_path_by_fd, is_safe_inode, reopen_fd_through_proc};
 use crate::util::other_io_error;
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::ops::Deref;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub type Inode = u64;
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct InodeIds {
     pub ino: libc::ino64_t,
     pub dev: libc::dev_t,
@@ -96,6 +97,11 @@ impl<'a> InodeData {
             }
             FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
         }
+    }
+
+    /// Try to obtain this inode's path through /proc/self/fd
+    pub fn get_path(&self, proc_self_fd: &File) -> io::Result<CString> {
+        get_path_by_fd(&self.get_file()?, proc_self_fd)
     }
 
     /// Open this inode with the given flags
