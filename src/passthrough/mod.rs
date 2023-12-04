@@ -1024,6 +1024,52 @@ impl PassthroughFs {
             Err(res_err)
         }
     }
+
+    pub fn open_root_node(&self) -> io::Result<()> {
+        // We use `O_PATH` because we just want this for traversing the directory tree
+        // and not for actually reading the contents. We don't use `open_relative_to()`
+        // here because we are not opening a guest-provided pathname. Also, `self.cfg.root_dir`
+        // is an absolute pathname, thus not relative to CWD, so we will not be able to open it
+        // if "/" didn't change (e.g., chroot or pivot_root)
+        let path_fd = openat(
+            &libc::AT_FDCWD,
+            self.cfg.root_dir.as_str(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+
+        let st = statx(&path_fd, None)?;
+        let handle = self.get_file_handle_opt(&path_fd, &st)?;
+
+        let file_or_handle = if let Some(h) = handle.as_ref() {
+            FileOrHandle::Handle(self.make_file_handle_openable(h)?)
+        } else {
+            FileOrHandle::File(path_fd)
+        };
+
+        // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
+        let inode = InodeData {
+            inode: fuse::ROOT_ID,
+            file_or_handle,
+            refcount: AtomicU64::new(2),
+            ids: InodeIds {
+                ino: st.st.st_ino,
+                dev: st.st.st_dev,
+                mnt_id: st.mnt_id,
+            },
+            mode: st.st.st_mode,
+        };
+
+        let mut inodes = self.inodes.write().unwrap();
+        if inodes.get(&inode.inode).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "Root node opened twice",
+            ));
+        }
+        inodes.insert(Arc::new(inode));
+
+        Ok(())
+    }
 }
 
 /// Decrement the refcount of the given `inode` ID, and remove it from the store when it reaches 0
@@ -1070,40 +1116,7 @@ impl FileSystem for PassthroughFs {
     type DirIter = ReadDir<Vec<u8>>;
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        // We use `O_PATH` because we just want this for traversing the directory tree
-        // and not for actually reading the contents. We don't use `open_relative_to()`
-        // here because we are not opening a guest-provided pathname. Also, `self.cfg.root_dir`
-        // is an absolute pathname, thus not relative to CWD, so we will not be able to open it
-        // if "/" didn't change (e.g., chroot or pivot_root)
-        let path_fd = openat(
-            &libc::AT_FDCWD,
-            self.cfg.root_dir.as_str(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )?;
-
-        let st = statx(&path_fd, None)?;
-        let handle = self.get_file_handle_opt(&path_fd, &st)?;
-
-        let file_or_handle = if let Some(h) = handle.as_ref() {
-            FileOrHandle::Handle(self.make_file_handle_openable(h)?)
-        } else {
-            FileOrHandle::File(path_fd)
-        };
-
-        let mut inodes = self.inodes.write().unwrap();
-
-        // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
-        inodes.insert(Arc::new(InodeData {
-            inode: fuse::ROOT_ID,
-            file_or_handle,
-            refcount: AtomicU64::new(2),
-            ids: InodeIds {
-                ino: st.st.st_ino,
-                dev: st.st.st_dev,
-                mnt_id: st.mnt_id,
-            },
-            mode: st.st.st_mode,
-        }));
+        self.open_root_node()?;
 
         let mut opts = if self.cfg.readdirplus {
             FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO
