@@ -17,7 +17,9 @@ use crate::filesystem::{
     SecContext, SetattrValid, SetxattrFlags, ZeroCopyReader, ZeroCopyWriter,
 };
 use crate::passthrough::credentials::{drop_effective_cap, UnixCredentials};
-use crate::passthrough::inode_store::{Inode, InodeData, InodeFile, InodeIds, InodeStore};
+use crate::passthrough::inode_store::{
+    Inode, InodeData, InodeFile, InodeIds, InodeStore, RwLockInodeStoreHelpers,
+};
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
 use crate::{fuse, oslib};
@@ -301,7 +303,7 @@ pub struct PassthroughFs {
     // the `O_PATH` option so they cannot be used for reading or writing any data. See the
     // documentation of the `O_PATH` flag in `open(2)` for more details on what one can and cannot
     // do with an fd opened with this flag.
-    inodes: RwLock<InodeStore>,
+    inodes: Arc<RwLock<InodeStore>>,
     next_inode: AtomicU64,
 
     // File descriptors for open files and directories. Unlike the fds in `inodes`, these _can_ be
@@ -377,7 +379,7 @@ impl PassthroughFs {
         };
 
         let mut fs = PassthroughFs {
-            inodes: RwLock::new(Default::default()),
+            inodes: Arc::new(RwLock::new(Default::default())),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(0),
@@ -670,7 +672,7 @@ impl PassthroughFs {
             mnt_id: st.mnt_id,
         };
 
-        let existing_inode = Self::claim_inode(&self.inodes.read().unwrap(), handle.as_ref(), &ids);
+        let existing_inode = self.inodes.claim_inode(handle.as_ref(), &ids).ok();
 
         let inode = if let Some(inode) = existing_inode {
             inode
@@ -681,83 +683,27 @@ impl PassthroughFs {
                 FileOrHandle::File(path_fd)
             };
 
-            // There is a possible race here where two (or more) threads end up creating an inode
-            // ID.  However, only the one in the thread that locks `self.inodes` first will be used
-            // and the others are wasted.
-            let inode = self.next_inode.fetch_add(1, Ordering::Relaxed);
-            let mut inodes = self.inodes.write().unwrap();
-
-            if let Some(inode) = Self::claim_inode(&inodes, handle.as_ref(), &ids) {
-                // An inode was added concurrently while we did not hold a lock on `self.inodes`, so
-                // we use that instead.  `file_or_handle` will be dropped.
-                inode
-            } else {
-                inodes.insert(Arc::new(InodeData {
-                    inode,
-                    file_or_handle,
-                    refcount: AtomicU64::new(1),
-                    ids,
-                    mode: st.st.st_mode,
-                }));
-
-                inode
-            }
+            let inode_data = InodeData {
+                inode: self.next_inode.fetch_add(1, Ordering::Relaxed),
+                file_or_handle,
+                refcount: AtomicU64::new(1),
+                ids,
+                mode: st.st.st_mode,
+            };
+            self.inodes.new_inode(inode_data)
         };
 
         Ok(Entry {
-            inode,
+            // By leaking, we transfer ownership of this refcount to the guest.  That is safe,
+            // because the guest is expected to explicitly release its reference and decrement the
+            // refcount via `FORGET` later.
+            inode: unsafe { inode.leak() },
             generation: 0,
             attr: st.st,
             attr_flags,
             attr_timeout: self.cfg.attr_timeout,
             entry_timeout: self.cfg.entry_timeout,
         })
-    }
-
-    /// Attempts to get an inode from `inodes` and increment its refcount.  Returns the inode
-    /// number on success and `None` on failure.  Reasons for failure can be that the inode isn't
-    /// in the map or that the refcount is zero.  This function will never increment a refcount
-    /// that's already zero.
-    fn claim_inode(
-        inodes: &InodeStore,
-        handle: Option<&FileHandle>,
-        ids: &InodeIds,
-    ) -> Option<Inode> {
-        let data = handle.and_then(|h| inodes.get_by_handle(h)).or_else(|| {
-            inodes.get_by_ids(ids).filter(|data| {
-                // When we have to fall back to looking up an inode by its inode ID, ensure
-                // that we hit an entry that has a valid file descriptor.  Having an FD
-                // open means that the inode cannot really be deleted until the FD is
-                // closed, so that the inode ID remains valid until we evict the
-                // `InodeData`.  With no FD open (and just a file handle), the inode can be
-                // deleted while we still have our `InodeData`, and so the inode ID may be
-                // reused by a completely different new inode.  Such inodes must be looked
-                // up by file handle, because this handle contains a generation ID to
-                // differentiate between the old and the new inode.
-                matches!(data.file_or_handle, FileOrHandle::File(_))
-            })
-        });
-        if let Some(data) = data {
-            // We use a CAS loop instead of `fetch_add()`, because we must never increment the
-            // refcount from zero to one.
-            let mut n = data.refcount.load(Ordering::Relaxed);
-            loop {
-                if n == 0 {
-                    return None;
-                }
-
-                match data.refcount.compare_exchange_weak(
-                    n,
-                    n + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return Some(data.inode),
-                    Err(old) => n = old,
-                }
-            }
-        }
-        None
     }
 
     fn do_open(
@@ -1080,6 +1026,7 @@ impl PassthroughFs {
     }
 }
 
+/// Decrement the refcount of the given `inode` ID, and remove it from the store when it reaches 0
 fn forget_one(inodes: &mut InodeStore, inode: Inode, count: u64) {
     if let Some(data) = inodes.get(&inode) {
         // Acquiring the write lock on the inode map prevents new lookups from incrementing the
@@ -1744,16 +1691,10 @@ impl FileSystem for PassthroughFs {
             .get(&olddir)
             .map(Arc::clone)
             .ok_or_else(ebadf)?;
-        let new_inode = self
-            .inodes
-            .read()
-            .unwrap()
-            .get(&newdir)
-            .map(Arc::clone)
-            .ok_or_else(ebadf)?;
+        let new_inode = self.inodes.get_strong(&newdir).map_err(|_| ebadf())?;
 
         let old_file = old_inode.get_file()?;
-        let new_file = new_inode.get_file()?;
+        let new_file = new_inode.get().get_file()?;
 
         // Safe because this doesn't modify any memory and we check the return value.
         // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
