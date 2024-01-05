@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
-use crate::buffer_io::{Reader, Writer};
+use crate::buffer_io::{InternallyTypedWriter, Reader, TypeableWriter, Writer};
 use crate::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, GetxattrReply,
     ListxattrReply, SecContext, SerializableFileSystem, ZeroCopyReader, ZeroCopyWriter,
@@ -66,12 +66,12 @@ impl<W: Writer> io::Write for ZcWriter<W> {
     }
 }
 
-pub struct Server<F: FileSystem + Sync> {
+pub struct Server<F: FileSystemInlineReply + Sync> {
     fs: F,
     options: AtomicU64,
 }
 
-impl<F: FileSystem + Sync> Server<F> {
+impl<F: FileSystemInlineReply + Sync> Server<F> {
     pub fn new(fs: F) -> Server<F> {
         Server {
             fs,
@@ -80,7 +80,7 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    pub fn handle_message<T: FsCacheReqHandler, R: Reader, W: Writer>(
+    pub fn handle_message<'a, T: FsCacheReqHandler, R: Reader, W: TypeableWriter<'a>>(
         &self,
         mut r: R,
         w: W,
@@ -91,8 +91,7 @@ impl<F: FileSystem + Sync> Server<F> {
         if in_header.len > (MAX_BUFFER_SIZE + FUSE_BUFFER_HEADER_SIZE) {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
@@ -103,7 +102,7 @@ impl<F: FileSystem + Sync> Server<F> {
             );
             match opcode {
                 Opcode::Lookup => self.lookup(in_header, r, w),
-                Opcode::Forget => self.forget(in_header, r), // No reply.
+                Opcode::Forget => self.forget(in_header, r, w),
                 Opcode::Getattr => self.getattr(in_header, r, w),
                 Opcode::Setattr => self.setattr(in_header, r, w),
                 Opcode::Readlink => self.readlink(in_header, w),
@@ -159,13 +158,12 @@ impl<F: FileSystem + Sync> Server<F> {
             );
             reply_error(
                 io::Error::from_raw_os_error(libc::ENOSYS),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             )
         }
     }
 
-    fn setupmapping<T: FsCacheReqHandler, R: Reader, W: Writer>(
+    fn setupmapping<'a, T: FsCacheReqHandler, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -181,8 +179,8 @@ impl<F: FileSystem + Sync> Server<F> {
                 moffset,
             } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-            match self.fs.setupmapping(
-                Context::from(in_header),
+            self.fs.setupmapping(
+                &mut RequestContext::from(in_header, w),
                 in_header.nodeid.into(),
                 fh.into(),
                 foffset,
@@ -190,20 +188,16 @@ impl<F: FileSystem + Sync> Server<F> {
                 flags,
                 moffset,
                 req,
-            ) {
-                Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-                Err(e) => reply_error(e, in_header.unique, w),
-            }
+            )
         } else {
             reply_error(
                 io::Error::from_raw_os_error(libc::EINVAL),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             )
         }
     }
 
-    fn removemapping<T: FsCacheReqHandler, R: Reader, W: Writer>(
+    fn removemapping<'a, T: FsCacheReqHandler, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -217,15 +211,13 @@ impl<F: FileSystem + Sync> Server<F> {
                 if size > MAX_BUFFER_SIZE as usize {
                     return reply_error(
                         io::Error::from_raw_os_error(libc::ENOMEM),
-                        in_header.unique,
-                        w,
+                        &mut RequestContext::from(in_header, w),
                     );
                 }
             } else {
                 return reply_error(
                     io::Error::from_raw_os_error(libc::EOVERFLOW),
-                    in_header.unique,
-                    w,
+                    &mut RequestContext::from(in_header, w),
                 );
             }
 
@@ -237,23 +229,22 @@ impl<F: FileSystem + Sync> Server<F> {
                 );
             }
 
-            match self
-                .fs
-                .removemapping(Context::from(in_header), requests, req)
-            {
-                Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-                Err(e) => reply_error(e, in_header.unique, w),
-            }
+            self.fs
+                .removemapping(&mut RequestContext::from(in_header, w), requests, req)
         } else {
             reply_error(
                 io::Error::from_raw_os_error(libc::EINVAL),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             )
         }
     }
 
-    fn lookup<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn lookup<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -264,30 +255,34 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(buf.as_ref())?;
 
-        match self
-            .fs
-            .lookup(Context::from(in_header), in_header.nodeid.into(), name)
-        {
-            Ok(entry) => {
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.lookup(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            name,
+        )
     }
 
-    fn forget<R: Reader>(&self, in_header: InHeader, mut r: R) -> Result<usize> {
+    fn forget<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        self.fs
-            .forget(Context::from(in_header), in_header.nodeid.into(), nlookup);
-
-        // There is no reply for forget messages.
-        Ok(0)
+        self.fs.forget(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            nlookup,
+        )
     }
 
-    fn getattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn getattr<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let GetattrIn { flags, fh, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let handle = if (flags & GETATTR_FH) != 0 {
@@ -296,24 +291,19 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        match self
-            .fs
-            .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
-        {
-            Ok((st, timeout)) => {
-                let out = AttrOut {
-                    attr_valid: timeout.as_secs(),
-                    attr_valid_nsec: timeout.subsec_nanos(),
-                    dummy: 0,
-                    attr: st.into(),
-                };
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.getattr(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            handle,
+        )
     }
 
-    fn setattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn setattr<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let setattr_in: SetattrIn = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let handle = if setattr_in.valid & FATTR_FH != 0 {
@@ -326,40 +316,28 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let st: libc::stat64 = setattr_in.into();
 
-        match self.fs.setattr(
-            Context::from(in_header),
+        self.fs.setattr(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             st,
             handle,
             valid,
-        ) {
-            Ok((st, timeout)) => {
-                let out = AttrOut {
-                    attr_valid: timeout.as_secs(),
-                    attr_valid_nsec: timeout.subsec_nanos(),
-                    dummy: 0,
-                    attr: st.into(),
-                };
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn readlink<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
-        match self
-            .fs
-            .readlink(Context::from(in_header), in_header.nodeid.into())
-        {
-            Ok(linkname) => {
-                // We need to disambiguate the option type here even though it is `None`.
-                reply_ok(None::<u8>, Some(&linkname), in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+    fn readlink<'a, W: TypeableWriter<'a>>(&self, in_header: InHeader, w: W) -> Result<usize> {
+        self.fs.readlink(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+        )
     }
 
-    fn symlink<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn symlink<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         // Unfortunately the name and linkname are encoded one after another and
         // separated by a nul character.
         let len = (in_header.len as usize)
@@ -378,23 +356,21 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
-        match self.fs.symlink(
-            Context::from(in_header),
+        self.fs.symlink(
+            &mut RequestContext::from(in_header, w),
             bytes_to_cstr(linkname)?,
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             extensions,
-        ) {
-            Ok(entry) => {
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn mknod<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn mknod<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let MknodIn {
             mode, rdev, umask, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -413,25 +389,23 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
-        match self.fs.mknod(
-            Context::from(in_header),
+        self.fs.mknod(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
             rdev,
             umask,
             extensions,
-        ) {
-            Ok(entry) => {
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn mkdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn mkdir<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let MkdirIn { mode, umask } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let remaining_len = (in_header.len as usize)
@@ -448,24 +422,22 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
-        match self.fs.mkdir(
-            Context::from(in_header),
+        self.fs.mkdir(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
             umask,
             extensions,
-        ) {
-            Ok(entry) => {
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn unlink<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn unlink<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -473,17 +445,19 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
+        self.fs.unlink(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn rmdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn rmdir<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -491,17 +465,14 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.rmdir(
-            Context::from(in_header),
+        self.fs.rmdir(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn do_rename<R: Reader, W: Writer>(
+    fn do_rename<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         msg_size: usize,
@@ -527,26 +498,33 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let (oldname, newname) = buf.split_at(split_pos);
 
-        match self.fs.rename(
-            Context::from(in_header),
+        self.fs.rename(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(oldname)?,
             newdir.into(),
             bytes_to_cstr(newname)?,
             flags,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn rename<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn rename<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let RenameIn { newdir } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         self.do_rename(in_header, size_of::<RenameIn>(), newdir, 0, r, w)
     }
 
-    fn rename2<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn rename2<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let Rename2In { newdir, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let flags =
@@ -555,7 +533,12 @@ impl<F: FileSystem + Sync> Server<F> {
         self.do_rename(in_header, size_of::<Rename2In>(), newdir, flags, r, w)
     }
 
-    fn link<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn link<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let LinkIn { oldnodeid } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let namelen = (in_header.len as usize)
@@ -566,48 +549,40 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.link(
-            Context::from(in_header),
+        self.fs.link(
+            &mut RequestContext::from(in_header, w),
             oldnodeid.into(),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
-        ) {
-            Ok(entry) => {
-                let out = EntryOut::from(entry);
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn open<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn open<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let OpenIn {
             flags, open_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
-        match self.fs.open(
-            Context::from(in_header),
+        self.fs.open(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             kill_priv,
             flags,
-        ) {
-            Ok((handle, opts)) => {
-                let out = OpenOut {
-                    fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn read<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, mut w: W) -> Result<usize> {
+    fn read<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let ReadIn {
             fh,
             offset,
@@ -624,37 +599,23 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZcWriter(w.split_at(size_of::<OutHeader>()).unwrap());
-
-        match self.fs.read(
-            Context::from(in_header),
+        self.fs.read(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
-            data_writer,
             size,
             offset,
             owner,
             flags,
-        ) {
-            Ok(count) => {
-                // Don't use `reply_ok` because we need to set a custom size length for the
-                // header.
-                let out = OutHeader {
-                    len: (size_of::<OutHeader>() + count) as u32,
-                    error: 0,
-                    unique: in_header.unique,
-                };
-
-                debug!("Replying OK, header: {:?}", out);
-                w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
-                Ok(out.len as usize)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn write<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn write<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let WriteIn {
             fh,
             offset,
@@ -676,8 +637,8 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let data_reader = ZcReader(r);
 
-        match self.fs.write(
-            Context::from(in_header),
+        self.fs.write(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             data_reader,
@@ -687,30 +648,22 @@ impl<F: FileSystem + Sync> Server<F> {
             delayed_write,
             kill_priv,
             flags,
-        ) {
-            Ok(count) => {
-                let out = WriteOut {
-                    size: count as u32,
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn statfs<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
-        match self
-            .fs
-            .statfs(Context::from(in_header), in_header.nodeid.into())
-        {
-            Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+    fn statfs<'a, W: TypeableWriter<'a>>(&self, in_header: InHeader, w: W) -> Result<usize> {
+        self.fs.statfs(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+        )
     }
 
-    fn release<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn release<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let ReleaseIn {
             fh,
             flags,
@@ -726,38 +679,42 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        match self.fs.release(
-            Context::from(in_header),
+        self.fs.release(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             flags,
             fh.into(),
             flush,
             flock_release,
             lock_owner,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn fsync<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn fsync<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let FsyncIn {
             fh, fsync_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
         let datasync = fsync_flags & 0x1 != 0;
 
-        match self.fs.fsync(
-            Context::from(in_header),
+        self.fs.fsync(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn setxattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn setxattr<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
         let (
             SetxattrIn {
@@ -807,20 +764,22 @@ impl<F: FileSystem + Sync> Server<F> {
             return Err(Error::InvalidXattrSize((size, value.len())));
         }
 
-        match self.fs.setxattr(
-            Context::from(in_header),
+        self.fs.setxattr(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             value,
             flags,
             SetxattrFlags::from_bits_truncate(setxattr_flags),
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn getxattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn getxattr<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let GetxattrIn { size, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let namelen = (in_header.len as usize)
@@ -834,31 +793,19 @@ impl<F: FileSystem + Sync> Server<F> {
         if size > MAX_BUFFER_SIZE {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
-        match self.fs.getxattr(
-            Context::from(in_header),
+        self.fs.getxattr(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
             size,
-        ) {
-            Ok(GetxattrReply::Value(val)) => reply_ok(None::<u8>, Some(&val), in_header.unique, w),
-            Ok(GetxattrReply::Count(count)) => {
-                let out = GetxattrOut {
-                    size: count,
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn listxattr<R: Reader, W: Writer>(
+    fn listxattr<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -869,29 +816,18 @@ impl<F: FileSystem + Sync> Server<F> {
         if size > MAX_BUFFER_SIZE {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
-        match self
-            .fs
-            .listxattr(Context::from(in_header), in_header.nodeid.into(), size)
-        {
-            Ok(ListxattrReply::Names(val)) => reply_ok(None::<u8>, Some(&val), in_header.unique, w),
-            Ok(ListxattrReply::Count(count)) => {
-                let out = GetxattrOut {
-                    size: count,
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.listxattr(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            size,
+        )
     }
 
-    fn removexattr<R: Reader, W: Writer>(
+    fn removexattr<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -907,147 +843,73 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(&buf)?;
 
-        match self
-            .fs
-            .removexattr(Context::from(in_header), in_header.nodeid.into(), name)
-        {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.removexattr(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            name,
+        )
     }
 
-    fn flush<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn flush<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let FlushIn { fh, lock_owner, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.flush(
-            Context::from(in_header),
+        self.fs.flush(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             lock_owner,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn init<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
-        let InitInCompat {
-            major,
-            minor,
-            max_readahead,
-            flags,
-        } = r.read_obj().map_err(Error::DecodeMessage)?;
+    fn init<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
+        let compat: InitInCompat = r.read_obj().map_err(Error::DecodeMessage)?;
+        let options = FsOptions::from_bits_truncate(compat.flags as u64);
 
-        let options = FsOptions::from_bits_truncate(flags as u64);
-
-        let InitInExt { flags2, .. } = if options.contains(FsOptions::INIT_EXT) {
+        let ext: InitInExt = if options.contains(FsOptions::INIT_EXT) {
             r.read_obj().map_err(Error::DecodeMessage)?
         } else {
             InitInExt::default()
         };
 
-        if major < KERNEL_VERSION {
-            error!("Unsupported fuse protocol version: {}.{}", major, minor);
-            return reply_error(
-                io::Error::from_raw_os_error(libc::EPROTO),
-                in_header.unique,
-                w,
-            );
+        let (enabled, bytes_written) =
+            self.fs
+                .init(&mut RequestContext::from(in_header, w), compat, ext)?;
+        if let Some(enabled) = enabled {
+            self.options.store(enabled.bits(), Ordering::Relaxed);
         }
-
-        if major > KERNEL_VERSION {
-            // Wait for the kernel to reply back with a 7.X version.
-            let out = InitOut {
-                major: KERNEL_VERSION,
-                minor: KERNEL_MINOR_VERSION,
-                ..Default::default()
-            };
-
-            return reply_ok(Some(out), None, in_header.unique, w);
-        }
-
-        if minor < MIN_KERNEL_MINOR_VERSION {
-            error!(
-                "Unsupported fuse protocol minor version: {}.{}",
-                major, minor
-            );
-            return reply_error(
-                io::Error::from_raw_os_error(libc::EPROTO),
-                in_header.unique,
-                w,
-            );
-        }
-
-        // These fuse features are supported by this server by default.
-        let supported = FsOptions::ASYNC_READ
-            | FsOptions::PARALLEL_DIROPS
-            | FsOptions::BIG_WRITES
-            | FsOptions::AUTO_INVAL_DATA
-            | FsOptions::ASYNC_DIO
-            | FsOptions::HAS_IOCTL_DIR
-            | FsOptions::ATOMIC_O_TRUNC
-            | FsOptions::MAX_PAGES
-            | FsOptions::SUBMOUNTS
-            | FsOptions::INIT_EXT
-            | FsOptions::CREATE_SUPP_GROUP;
-
-        let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
-        let capable = FsOptions::from_bits_truncate(flags_64);
-
-        let page_size: u32 = unsafe { libc::sysconf(libc::_SC_PAGESIZE).try_into().unwrap() };
-        let max_pages = ((MAX_BUFFER_SIZE - 1) / page_size) + 1;
-
-        match self.fs.init(capable) {
-            Ok(want) => {
-                let enabled = (capable & (want | supported)).bits();
-                self.options.store(enabled, Ordering::Relaxed);
-
-                let out = InitOut {
-                    major: KERNEL_VERSION,
-                    minor: KERNEL_MINOR_VERSION,
-                    max_readahead,
-                    flags: enabled as u32,
-                    max_background: u16::MAX,
-                    congestion_threshold: (u16::MAX / 4) * 3,
-                    max_write: MAX_BUFFER_SIZE,
-                    time_gran: 1, // nanoseconds
-                    max_pages: max_pages.try_into().unwrap(),
-                    map_alignment: 0,
-                    flags2: (enabled >> 32) as u32,
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        Ok(bytes_written)
     }
 
-    fn opendir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn opendir<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .opendir(Context::from(in_header), in_header.nodeid.into(), flags)
-        {
-            Ok((handle, opts)) => {
-                let out = OpenOut {
-                    fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.opendir(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            flags,
+        )
     }
 
-    fn readdir<R: Reader, W: Writer>(
+    fn readdir<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
-        mut w: W,
+        w: W,
     ) -> Result<usize> {
         let ReadIn {
             fh, offset, size, ..
@@ -1056,8 +918,7 @@ impl<F: FileSystem + Sync> Server<F> {
         if size > MAX_BUFFER_SIZE {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
@@ -1065,89 +926,24 @@ impl<F: FileSystem + Sync> Server<F> {
         if available_bytes < size as usize {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
-        // Skip over enough bytes for the header.
-        let unique = in_header.unique;
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
-        let result = match self.fs.readdir(
-            Context::from(in_header),
+        self.fs.readdir(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             size,
             offset,
-        ) {
-            Ok(mut entries) => {
-                let mut total_written = 0;
-                let mut err = None;
-                while let Some(dirent) = entries.next() {
-                    let remaining = (size as usize).saturating_sub(total_written);
-                    match add_dirent(&mut cursor, remaining, dirent, None) {
-                        // No more space left in the buffer.
-                        Ok(0) => break,
-                        Ok(bytes_written) => {
-                            total_written += bytes_written;
-                        }
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = err {
-                    Err(err)
-                } else {
-                    Ok(total_written)
-                }
-            }
-            Err(e) => Err(e),
-        };
-
-        match result {
-            Ok(total_written) => reply_readdir(total_written, unique, w),
-            Err(e) => reply_error(e, unique, w),
-        }
+        )
     }
 
-    fn handle_dirent<'d>(
-        &self,
-        in_header: &InHeader,
-        dir_entry: DirEntry<'d>,
-    ) -> io::Result<(DirEntry<'d>, Entry)> {
-        let parent = in_header.nodeid.into();
-        let name = dir_entry.name.to_bytes();
-        let entry = if name == CURRENT_DIR_CSTR || name == PARENT_DIR_CSTR {
-            // Don't do lookups on the current directory or the parent directory. Safe because
-            // this only contains integer fields and any value is valid.
-            let mut attr = unsafe { MaybeUninit::<libc::stat64>::zeroed().assume_init() };
-            attr.st_ino = dir_entry.ino;
-            attr.st_mode = dir_entry.type_ << 12;
-
-            // We use 0 for the inode value to indicate a negative entry.
-            Entry {
-                inode: 0,
-                generation: 0,
-                attr,
-                attr_flags: 0,
-                attr_timeout: Duration::from_secs(0),
-                entry_timeout: Duration::from_secs(0),
-            }
-        } else {
-            self.fs
-                .lookup(Context::from(*in_header), parent, dir_entry.name)?
-        };
-
-        Ok((dir_entry, entry))
-    }
-
-    fn readdirplus<R: Reader, W: Writer>(
+    fn readdirplus<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
-        mut w: W,
+        w: W,
     ) -> Result<usize> {
         let ReadIn {
             fh, offset, size, ..
@@ -1156,8 +952,7 @@ impl<F: FileSystem + Sync> Server<F> {
         if size > MAX_BUFFER_SIZE {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
@@ -1165,79 +960,20 @@ impl<F: FileSystem + Sync> Server<F> {
         if available_bytes < size as usize {
             return reply_error(
                 io::Error::from_raw_os_error(libc::ENOMEM),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
-        // Skip over enough bytes for the header.
-        let unique = in_header.unique;
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
-        let result = match self.fs.readdir(
-            Context::from(in_header),
+        self.fs.readdirplus(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             size,
             offset,
-        ) {
-            Ok(mut entries) => {
-                let mut total_written = 0;
-                let mut err = None;
-                while let Some(dirent) = entries.next() {
-                    let mut entry_inode = None;
-                    let bytes_written =
-                        self.handle_dirent(&in_header, dirent).and_then(|(d, e)| {
-                            entry_inode = Some(e.inode);
-                            let remaining = (size as usize).saturating_sub(total_written);
-                            add_dirent(&mut cursor, remaining, d, Some(e))
-                        });
-                    match bytes_written {
-                        Ok(0) => {
-                            // No more space left in the buffer but we need to undo the lookup
-                            // that created the Entry or we will end up with mismatched lookup
-                            // counts.
-                            if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
-                            }
-                            break;
-                        }
-                        Ok(bytes_written) => {
-                            total_written += bytes_written;
-                        }
-                        Err(e) => {
-                            if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
-                            }
-
-                            if total_written == 0 {
-                                // We haven't filled any entries yet so we can just propagate
-                                // the error.
-                                err = Some(e);
-                            }
-
-                            // We already filled in some entries. Returning an error now will
-                            // cause lookup count mismatches for those entries so just return
-                            // whatever we already have.
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = err {
-                    Err(err)
-                } else {
-                    Ok(total_written)
-                }
-            }
-            Err(e) => Err(e),
-        };
-
-        match result {
-            Ok(total_written) => reply_readdir(total_written, unique, w),
-            Err(e) => reply_error(e, unique, w),
-        }
+        )
     }
 
-    fn releasedir<R: Reader, W: Writer>(
+    fn releasedir<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -1245,71 +981,81 @@ impl<F: FileSystem + Sync> Server<F> {
     ) -> Result<usize> {
         let ReleaseIn { fh, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.releasedir(
-            Context::from(in_header),
+        self.fs.releasedir(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             flags,
             fh.into(),
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn fsyncdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn fsyncdir<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let FsyncIn {
             fh, fsync_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
         let datasync = fsync_flags & 0x1 != 0;
 
-        match self.fs.fsyncdir(
-            Context::from(in_header),
+        self.fs.fsyncdir(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn getlk<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.getlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+    fn getlk<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.getlk(&mut RequestContext::from(in_header, w))
     }
 
-    fn setlk<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.setlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+    fn setlk<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.setlk(&mut RequestContext::from(in_header, w))
     }
 
-    fn setlkw<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.setlkw() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+    fn setlkw<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.setlkw(&mut RequestContext::from(in_header, w))
     }
 
-    fn access<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn access<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .access(Context::from(in_header), in_header.nodeid.into(), mask)
-        {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        self.fs.access(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+            mask,
+        )
     }
 
-    fn create<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn create<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let CreateIn {
             flags,
             mode,
@@ -1335,8 +1081,8 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
-        match self.fs.create(
-            Context::from(in_header),
+        self.fs.create(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -1344,45 +1090,20 @@ impl<F: FileSystem + Sync> Server<F> {
             flags,
             umask,
             extensions,
-        ) {
-            Ok((entry, handle, opts)) => {
-                let entry_out = EntryOut {
-                    nodeid: entry.inode,
-                    generation: entry.generation,
-                    entry_valid: entry.entry_timeout.as_secs(),
-                    attr_valid: entry.attr_timeout.as_secs(),
-                    entry_valid_nsec: entry.entry_timeout.subsec_nanos(),
-                    attr_valid_nsec: entry.attr_timeout.subsec_nanos(),
-                    attr: Attr::with_flags(entry.attr, entry.attr_flags),
-                };
-                let open_out = OpenOut {
-                    fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
-                    ..Default::default()
-                };
-
-                // Kind of a hack to write both structs.
-                reply_ok(
-                    Some(entry_out),
-                    Some(open_out.as_slice()),
-                    in_header.unique,
-                    w,
-                )
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
     fn interrupt(&self, _in_header: InHeader) -> usize {
         0
     }
 
-    fn bmap<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.bmap() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+    fn bmap<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.bmap(&mut RequestContext::from(in_header, w))
     }
 
     fn destroy(&self) -> usize {
@@ -1394,36 +1115,35 @@ impl<F: FileSystem + Sync> Server<F> {
         0
     }
 
-    fn ioctl<R: Reader, W: Writer>(&self, in_header: InHeader, _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.ioctl() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+    fn ioctl<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.ioctl(&mut RequestContext::from(in_header, w))
     }
 
-    fn poll<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
-        if let Err(e) = self.fs.poll() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn notify_reply<R: Reader, W: Writer>(
+    fn poll<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut _r: R,
         w: W,
     ) -> Result<usize> {
-        if let Err(e) = self.fs.notify_reply() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+        self.fs.poll(&mut RequestContext::from(in_header, w))
     }
 
-    fn batch_forget<R: Reader, W: Writer>(
+    fn notify_reply<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs
+            .notify_reply(&mut RequestContext::from(in_header, w))
+    }
+
+    fn batch_forget<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -1435,15 +1155,13 @@ impl<F: FileSystem + Sync> Server<F> {
             if size > MAX_BUFFER_SIZE as usize {
                 return reply_error(
                     io::Error::from_raw_os_error(libc::ENOMEM),
-                    in_header.unique,
-                    w,
+                    &mut RequestContext::from(in_header, w),
                 );
             }
         } else {
             return reply_error(
                 io::Error::from_raw_os_error(libc::EOVERFLOW),
-                in_header.unique,
-                w,
+                &mut RequestContext::from(in_header, w),
             );
         }
 
@@ -1456,13 +1174,11 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        self.fs.batch_forget(Context::from(in_header), requests);
-
-        // No reply for forget messages.
-        Ok(0)
+        self.fs
+            .batch_forget(&mut RequestContext::from(in_header, w), requests)
     }
 
-    fn fallocate<R: Reader, W: Writer>(
+    fn fallocate<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -1476,41 +1192,36 @@ impl<F: FileSystem + Sync> Server<F> {
             ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.fallocate(
-            Context::from(in_header),
+        self.fs.fallocate(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             mode,
             offset,
             length,
-        ) {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn lseek<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
+    fn lseek<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let LseekIn {
             fh, offset, whence, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.lseek(
-            Context::from(in_header),
+        self.fs.lseek(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh.into(),
             offset,
             whence,
-        ) {
-            Ok(offset) => {
-                let out = LseekOut { offset };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn copyfilerange<R: Reader, W: Writer>(
+    fn copyfilerange<'a, R: Reader, W: TypeableWriter<'a>>(
         &self,
         in_header: InHeader,
         mut r: R,
@@ -1527,8 +1238,8 @@ impl<F: FileSystem + Sync> Server<F> {
             ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self.fs.copyfilerange(
-            Context::from(in_header),
+        self.fs.copyfilerange(
+            &mut RequestContext::from(in_header, w),
             in_header.nodeid.into(),
             fh_in.into(),
             off_in,
@@ -1537,40 +1248,29 @@ impl<F: FileSystem + Sync> Server<F> {
             off_out,
             len,
             flags,
-        ) {
-            Ok(count) => {
-                let out = WriteOut {
-                    size: count as u32,
-                    ..Default::default()
-                };
-
-                reply_ok(Some(out), None, in_header.unique, w)
-            }
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+        )
     }
 
-    fn syncfs<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
-        match self
-            .fs
-            .syncfs(Context::from(in_header), in_header.nodeid.into())
-        {
-            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
-            Err(e) => reply_error(e, in_header.unique, w),
-        }
+    fn syncfs<'a, W: TypeableWriter<'a>>(&self, in_header: InHeader, w: W) -> Result<usize> {
+        self.fs.syncfs(
+            &mut RequestContext::from(in_header, w),
+            in_header.nodeid.into(),
+        )
     }
 
-    fn tmpfile<R: Reader, W: Writer>(&self, in_header: InHeader, _r: R, w: W) -> Result<usize> {
-        let e = self
-            .fs
-            .tmpfile()
-            .err()
-            .unwrap_or_else(|| panic!("unsupported operation"));
-        reply_error(e, in_header.unique, w)
+    fn tmpfile<'a, R: Reader, W: TypeableWriter<'a>>(
+        &self,
+        in_header: InHeader,
+        _r: R,
+        w: W,
+    ) -> Result<usize> {
+        self.fs.tmpfile(&mut RequestContext::from(in_header, w))
     }
 }
 
-impl<F: FileSystem + SerializableFileSystem + Sync> SerializableFileSystem for Server<F> {
+impl<F: FileSystemInlineReply + SerializableFileSystem + Sync> SerializableFileSystem
+    for Server<F>
+{
     fn prepare_serialization(&self, cancel: Arc<AtomicBool>) {
         self.fs.prepare_serialization(cancel)
     }
@@ -1584,24 +1284,25 @@ impl<F: FileSystem + SerializableFileSystem + Sync> SerializableFileSystem for S
     }
 }
 
-fn reply_readdir<W: Writer>(len: usize, unique: u64, mut w: W) -> Result<usize> {
+fn reply_readdir<W: Writer>(len: usize, req: &mut RequestContext<W>) -> Result<usize> {
     let out = OutHeader {
         len: (size_of::<OutHeader>() + len) as u32,
         error: 0,
-        unique,
+        unique: req.unique,
     };
 
     debug!("Replying OK, header: {:?}", out);
-    w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
-    w.flush().map_err(Error::FlushMessage)?;
+    req.w
+        .write_all(out.as_slice())
+        .map_err(Error::EncodeMessage)?;
+    req.w.flush().map_err(Error::FlushMessage)?;
     Ok(out.len as usize)
 }
 
-fn reply_ok<T: ByteValued, W: Writer>(
+pub fn reply_ok<T: ByteValued, W: Writer>(
     out: Option<T>,
     data: Option<&[u8]>,
-    unique: u64,
-    mut w: W,
+    req: &mut RequestContext<W>,
 ) -> Result<usize> {
     let mut len = size_of::<OutHeader>();
 
@@ -1616,24 +1317,27 @@ fn reply_ok<T: ByteValued, W: Writer>(
     let header = OutHeader {
         len: len as u32,
         error: 0,
-        unique,
+        unique: req.unique,
     };
 
     debug!("Replying OK, header: {:?}", header);
 
-    w.write_all(header.as_slice())
+    req.w
+        .write_all(header.as_slice())
         .map_err(Error::EncodeMessage)?;
 
     if let Some(out) = out {
-        w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+        req.w
+            .write_all(out.as_slice())
+            .map_err(Error::EncodeMessage)?;
     }
 
     if let Some(data) = data {
-        w.write_all(data).map_err(Error::EncodeMessage)?;
+        req.w.write_all(data).map_err(Error::EncodeMessage)?;
     }
 
-    debug_assert_eq!(len, w.bytes_written());
-    Ok(w.bytes_written())
+    debug_assert_eq!(len, req.w.bytes_written());
+    Ok(len)
 }
 
 fn strerror(error: i32) -> String {
@@ -1651,11 +1355,11 @@ fn strerror(error: i32) -> String {
     String::from_utf8(err_desc.to_vec()).unwrap_or_else(|_| "".to_owned())
 }
 
-fn reply_error<W: Writer>(e: io::Error, unique: u64, mut w: W) -> Result<usize> {
+pub fn reply_error<W: Writer>(e: io::Error, req: &mut RequestContext<W>) -> Result<usize> {
     let header = OutHeader {
         len: size_of::<OutHeader>() as u32,
         error: -e.raw_os_error().unwrap_or(libc::EIO),
-        unique,
+        unique: req.unique,
     };
 
     debug!(
@@ -1666,11 +1370,12 @@ fn reply_error<W: Writer>(e: io::Error, unique: u64, mut w: W) -> Result<usize> 
         header.len
     );
 
-    w.write_all(header.as_slice())
+    req.w
+        .write_all(header.as_slice())
         .map_err(Error::EncodeMessage)?;
 
-    debug_assert_eq!(header.len as usize, w.bytes_written());
-    Ok(w.bytes_written())
+    debug_assert_eq!(header.len as usize, req.w.bytes_written());
+    Ok(header.len as usize)
 }
 
 fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
@@ -1866,4 +1571,1291 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
     }
 
     Ok(extensions)
+}
+
+#[allow(unused_variables)]
+pub trait FileSystemInlineReply {
+    type Inode: From<u64> + Into<u64>;
+    type Handle: From<u64> + Into<u64>;
+
+    fn init<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        compat: InitInCompat,
+        ext: InitInExt,
+    ) -> Result<(Option<FsOptions>, usize)>;
+    fn destroy(&self);
+    fn lookup<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize>;
+    fn forget<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        count: u64,
+    ) -> Result<usize>;
+    fn batch_forget<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        requests: Vec<(Self::Inode, u64)>,
+    ) -> Result<usize>;
+    fn getattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Option<Self::Handle>,
+    ) -> Result<usize>;
+    fn setattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        attr: libc::stat64,
+        handle: Option<Self::Handle>,
+        valid: SetattrValid,
+    ) -> Result<usize>;
+    fn readlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize>;
+    fn symlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        linkname: &CStr,
+        parent: Self::Inode,
+        name: &CStr,
+        extensions: Extensions,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn mknod<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize>;
+    fn mkdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize>;
+    fn unlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize>;
+    fn rmdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize>;
+    fn rename<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        olddir: Self::Inode,
+        oldname: &CStr,
+        newdir: Self::Inode,
+        newname: &CStr,
+        flags: u32,
+    ) -> Result<usize>;
+    fn link<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        newparent: Self::Inode,
+        newname: &CStr,
+    ) -> Result<usize>;
+    fn open<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        kill_priv: bool,
+        flags: u32,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn create<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        kill_priv: bool,
+        flags: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn read<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+        lock_owner: Option<u64>,
+        flags: u32,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn write<'a, R: io::Read + ZeroCopyReader, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        r: R,
+        size: u32,
+        offset: u64,
+        lock_owner: Option<u64>,
+        delayed_write: bool,
+        kill_priv: bool,
+        flags: u32,
+    ) -> Result<usize>;
+    fn flush<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        lock_owner: u64,
+    ) -> Result<usize>;
+    fn fsync<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        datasync: bool,
+        handle: Self::Handle,
+    ) -> Result<usize>;
+    fn fallocate<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        mode: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn release<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+        handle: Self::Handle,
+        flush: bool,
+        flock_release: bool,
+        lock_owner: Option<u64>,
+    ) -> Result<usize>;
+    fn statfs<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize>;
+    fn setxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+        extra_flags: SetxattrFlags,
+    ) -> Result<usize>;
+    fn getxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        size: u32,
+    ) -> Result<usize>;
+    fn listxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        size: u32,
+    ) -> Result<usize>;
+    fn removexattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize>;
+    fn opendir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+    ) -> Result<usize>;
+    fn readdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+    ) -> Result<usize>;
+    fn readdirplus<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+    ) -> Result<usize>;
+    fn fsyncdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        datasync: bool,
+        handle: Self::Handle,
+    ) -> Result<usize>;
+    fn releasedir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+        handle: Self::Handle,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn setupmapping<'a, T: FsCacheReqHandler, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        foffset: u64,
+        len: u64,
+        flags: u64,
+        moffset: u64,
+        vu_req: &mut T,
+    ) -> Result<usize>;
+    fn removemapping<'a, T: FsCacheReqHandler, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        requests: Vec<RemovemappingOne>,
+        vu_req: &mut T,
+    ) -> Result<usize>;
+    fn access<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        mask: u32,
+    ) -> Result<usize>;
+    fn lseek<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        offset: u64,
+        whence: u32,
+    ) -> Result<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn copyfilerange<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode_in: Self::Inode,
+        handle_in: Self::Handle,
+        offset_in: u64,
+        inode_out: Self::Inode,
+        handle_out: Self::Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<usize>;
+    fn syncfs<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize>;
+    fn getlk<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn setlk<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn setlkw<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn ioctl<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn bmap<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn poll<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+    fn notify_reply<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>)
+        -> Result<usize>;
+    fn tmpfile<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize>;
+}
+
+fn handle_dirent<'a, 'd, F: FileSystem, W: TypeableWriter<'a>>(
+    f: &F,
+    req: &mut RequestContext<W>,
+    parent: F::Inode,
+    dir_entry: DirEntry<'d>,
+) -> io::Result<(DirEntry<'d>, Entry)> {
+    let name = dir_entry.name.to_bytes();
+    let entry = if name == CURRENT_DIR_CSTR || name == PARENT_DIR_CSTR {
+        // Don't do lookups on the current directory or the parent directory. Safe because
+        // this only contains integer fields and any value is valid.
+        let mut attr = unsafe { MaybeUninit::<libc::stat64>::zeroed().assume_init() };
+        attr.st_ino = dir_entry.ino;
+        attr.st_mode = dir_entry.type_ << 12;
+
+        // We use 0 for the inode value to indicate a negative entry.
+        Entry {
+            inode: 0,
+            generation: 0,
+            attr,
+            attr_flags: 0,
+            attr_timeout: Duration::from_secs(0),
+            entry_timeout: Duration::from_secs(0),
+        }
+    } else {
+        f.lookup(req.ctx, parent, dir_entry.name)?
+    };
+
+    Ok((dir_entry, entry))
+}
+
+pub struct RequestContext<W: Writer> {
+    pub ctx: Context,
+    pub unique: u64,
+    pub w: W,
+}
+
+impl<'a, W: TypeableWriter<'a>> RequestContext<W> {
+    pub fn internally_typed(&mut self) -> RequestContext<InternallyTypedWriter<'_, 'a>> {
+        RequestContext {
+            ctx: self.ctx,
+            unique: self.unique,
+            w: self.w.internally_typed(),
+        }
+    }
+}
+
+impl<'a, W: TypeableWriter<'a>> RequestContext<W> {
+    fn from(in_header: InHeader, w: W) -> Self {
+        let unique = in_header.unique;
+        RequestContext {
+            ctx: Context::from(in_header),
+            unique,
+            w,
+        }
+    }
+}
+
+impl<F: FileSystem> FileSystemInlineReply for F {
+    type Inode = F::Inode;
+    type Handle = F::Handle;
+
+    fn init<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        compat: InitInCompat,
+        ext: InitInExt,
+    ) -> Result<(Option<FsOptions>, usize)> {
+        let InitInCompat {
+            major,
+            minor,
+            max_readahead,
+            flags,
+        } = compat;
+
+        let InitInExt { flags2, .. } = ext;
+
+        if major < KERNEL_VERSION {
+            error!("Unsupported fuse protocol version: {}.{}", major, minor);
+            return reply_error(io::Error::from_raw_os_error(libc::EPROTO), req)
+                .map(|bw| (None, bw));
+        }
+
+        if major > KERNEL_VERSION {
+            // Wait for the kernel to reply back with a 7.X version.
+            let out = InitOut {
+                major: KERNEL_VERSION,
+                minor: KERNEL_MINOR_VERSION,
+                ..Default::default()
+            };
+
+            return reply_ok(Some(out), None, req).map(|bw| (None, bw));
+        }
+
+        if minor < MIN_KERNEL_MINOR_VERSION {
+            error!(
+                "Unsupported fuse protocol minor version: {}.{}",
+                major, minor
+            );
+            return reply_error(io::Error::from_raw_os_error(libc::EPROTO), req)
+                .map(|bw| (None, bw));
+        }
+
+        // These fuse features are supported by this server by default.
+        let supported = FsOptions::ASYNC_READ
+            | FsOptions::PARALLEL_DIROPS
+            | FsOptions::BIG_WRITES
+            | FsOptions::AUTO_INVAL_DATA
+            | FsOptions::ASYNC_DIO
+            | FsOptions::HAS_IOCTL_DIR
+            | FsOptions::ATOMIC_O_TRUNC
+            | FsOptions::MAX_PAGES
+            | FsOptions::SUBMOUNTS
+            | FsOptions::INIT_EXT
+            | FsOptions::CREATE_SUPP_GROUP;
+
+        let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
+        let capable = FsOptions::from_bits_truncate(flags_64);
+
+        let page_size: u32 = unsafe { libc::sysconf(libc::_SC_PAGESIZE).try_into().unwrap() };
+        let max_pages = ((MAX_BUFFER_SIZE - 1) / page_size) + 1;
+
+        match FileSystem::init(self, capable) {
+            Ok(want) => {
+                let enabled = capable & (want | supported);
+
+                let out = InitOut {
+                    major: KERNEL_VERSION,
+                    minor: KERNEL_MINOR_VERSION,
+                    max_readahead,
+                    flags: enabled.bits() as u32,
+                    max_background: u16::MAX,
+                    congestion_threshold: (u16::MAX / 4) * 3,
+                    max_write: MAX_BUFFER_SIZE,
+                    time_gran: 1, // nanoseconds
+                    max_pages: max_pages.try_into().unwrap(),
+                    map_alignment: 0,
+                    flags2: (enabled.bits() >> 32) as u32,
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req).map(|bw| (Some(enabled), bw))
+            }
+            Err(e) => reply_error(e, req).map(|bw| (None, bw)),
+        }
+    }
+
+    fn destroy(&self) {
+        FileSystem::destroy(self)
+    }
+
+    fn lookup<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize> {
+        match FileSystem::lookup(self, req.ctx, parent, name) {
+            Ok(entry) => {
+                let out = EntryOut::from(entry);
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn forget<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        count: u64,
+    ) -> Result<usize> {
+        FileSystem::forget(self, req.ctx, inode, count);
+
+        // There is no reply for forget messages.
+        Ok(0)
+    }
+
+    fn batch_forget<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        requests: Vec<(Self::Inode, u64)>,
+    ) -> Result<usize> {
+        FileSystem::batch_forget(self, req.ctx, requests);
+
+        // No reply for forget messages.
+        Ok(0)
+    }
+
+    fn getattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Option<Self::Handle>,
+    ) -> Result<usize> {
+        match FileSystem::getattr(self, req.ctx, inode, handle) {
+            Ok((st, timeout)) => {
+                let out = AttrOut {
+                    attr_valid: timeout.as_secs(),
+                    attr_valid_nsec: timeout.subsec_nanos(),
+                    dummy: 0,
+                    attr: st.into(),
+                };
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn setattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        attr: libc::stat64,
+        handle: Option<Self::Handle>,
+        valid: SetattrValid,
+    ) -> Result<usize> {
+        match FileSystem::setattr(self, req.ctx, inode, attr, handle, valid) {
+            Ok((st, timeout)) => {
+                let out = AttrOut {
+                    attr_valid: timeout.as_secs(),
+                    attr_valid_nsec: timeout.subsec_nanos(),
+                    dummy: 0,
+                    attr: st.into(),
+                };
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn readlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize> {
+        match FileSystem::readlink(self, req.ctx, inode) {
+            Ok(linkname) => {
+                // We need to disambiguate the option type here even though it is `None`.
+                reply_ok(None::<u8>, Some(&linkname), req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn symlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        linkname: &CStr,
+        parent: Self::Inode,
+        name: &CStr,
+        extensions: Extensions,
+    ) -> Result<usize> {
+        match FileSystem::symlink(self, req.ctx, linkname, parent, name, extensions) {
+            Ok(entry) => {
+                let out = EntryOut::from(entry);
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mknod<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        rdev: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize> {
+        match FileSystem::mknod(self, req.ctx, inode, name, mode, rdev, umask, extensions) {
+            Ok(entry) => {
+                let out = EntryOut::from(entry);
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn mkdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize> {
+        match FileSystem::mkdir(self, req.ctx, parent, name, mode, umask, extensions) {
+            Ok(entry) => {
+                let out = EntryOut::from(entry);
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn unlink<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize> {
+        match FileSystem::unlink(self, req.ctx, parent, name) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn rmdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize> {
+        match FileSystem::rmdir(self, req.ctx, parent, name) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn rename<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        olddir: Self::Inode,
+        oldname: &CStr,
+        newdir: Self::Inode,
+        newname: &CStr,
+        flags: u32,
+    ) -> Result<usize> {
+        match FileSystem::rename(self, req.ctx, olddir, oldname, newdir, newname, flags) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn link<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        newparent: Self::Inode,
+        newname: &CStr,
+    ) -> Result<usize> {
+        match FileSystem::link(self, req.ctx, inode, newparent, newname) {
+            Ok(entry) => {
+                let out = EntryOut::from(entry);
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn open<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        kill_priv: bool,
+        flags: u32,
+    ) -> Result<usize> {
+        match FileSystem::open(self, req.ctx, inode, kill_priv, flags) {
+            Ok((handle, opts)) => {
+                let out = OpenOut {
+                    fh: handle.map(Into::into).unwrap_or(0),
+                    open_flags: opts.bits(),
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        parent: Self::Inode,
+        name: &CStr,
+        mode: u32,
+        kill_priv: bool,
+        flags: u32,
+        umask: u32,
+        extensions: Extensions,
+    ) -> Result<usize> {
+        match FileSystem::create(
+            self, req.ctx, parent, name, mode, kill_priv, flags, umask, extensions,
+        ) {
+            Ok((entry, handle, opts)) => {
+                let entry_out = EntryOut {
+                    nodeid: entry.inode,
+                    generation: entry.generation,
+                    entry_valid: entry.entry_timeout.as_secs(),
+                    attr_valid: entry.attr_timeout.as_secs(),
+                    entry_valid_nsec: entry.entry_timeout.subsec_nanos(),
+                    attr_valid_nsec: entry.attr_timeout.subsec_nanos(),
+                    attr: Attr::with_flags(entry.attr, entry.attr_flags),
+                };
+                let open_out = OpenOut {
+                    fh: handle.map(Into::into).unwrap_or(0),
+                    open_flags: opts.bits(),
+                    ..Default::default()
+                };
+
+                // Kind of a hack to write both structs.
+                reply_ok(Some(entry_out), Some(open_out.as_slice()), req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+        lock_owner: Option<u64>,
+        flags: u32,
+    ) -> Result<usize> {
+        // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
+        let data_writer = ZcWriter(req.w.split_at(size_of::<OutHeader>()).unwrap());
+
+        match FileSystem::read(
+            self,
+            req.ctx,
+            inode,
+            handle,
+            data_writer,
+            size,
+            offset,
+            lock_owner,
+            flags,
+        ) {
+            Ok(count) => {
+                // Don't use `reply_ok` because we need to set a custom size length for the
+                // header.
+                let out = OutHeader {
+                    len: (size_of::<OutHeader>() + count) as u32,
+                    error: 0,
+                    unique: req.unique,
+                };
+
+                debug!("Replying OK, header: {:?}", out);
+                req.w
+                    .write_all(out.as_slice())
+                    .map_err(Error::EncodeMessage)?;
+                Ok(out.len as usize)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write<'a, R: io::Read + ZeroCopyReader, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        r: R,
+        size: u32,
+        offset: u64,
+        lock_owner: Option<u64>,
+        delayed_write: bool,
+        kill_priv: bool,
+        flags: u32,
+    ) -> Result<usize> {
+        match FileSystem::write(
+            self,
+            req.ctx,
+            inode,
+            handle,
+            r,
+            size,
+            offset,
+            lock_owner,
+            delayed_write,
+            kill_priv,
+            flags,
+        ) {
+            Ok(count) => {
+                let out = WriteOut {
+                    size: count as u32,
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn flush<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        lock_owner: u64,
+    ) -> Result<usize> {
+        match FileSystem::flush(self, req.ctx, inode, handle, lock_owner) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn fsync<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        datasync: bool,
+        handle: Self::Handle,
+    ) -> Result<usize> {
+        match FileSystem::fsync(self, req.ctx, inode, datasync, handle) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn fallocate<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        mode: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<usize> {
+        match FileSystem::fallocate(self, req.ctx, inode, handle, mode, offset, length) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+        handle: Self::Handle,
+        flush: bool,
+        flock_release: bool,
+        lock_owner: Option<u64>,
+    ) -> Result<usize> {
+        match FileSystem::release(
+            self,
+            req.ctx,
+            inode,
+            flags,
+            handle,
+            flush,
+            flock_release,
+            lock_owner,
+        ) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn statfs<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize> {
+        match FileSystem::statfs(self, req.ctx, inode) {
+            Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn setxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        value: &[u8],
+        flags: u32,
+        extra_flags: SetxattrFlags,
+    ) -> Result<usize> {
+        match FileSystem::setxattr(self, req.ctx, inode, name, value, flags, extra_flags) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn getxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+        size: u32,
+    ) -> Result<usize> {
+        match FileSystem::getxattr(self, req.ctx, inode, name, size) {
+            Ok(GetxattrReply::Value(val)) => reply_ok(None::<u8>, Some(&val), req),
+            Ok(GetxattrReply::Count(count)) => {
+                let out = GetxattrOut {
+                    size: count,
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn listxattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        size: u32,
+    ) -> Result<usize> {
+        match FileSystem::listxattr(self, req.ctx, inode, size) {
+            Ok(ListxattrReply::Names(val)) => reply_ok(None::<u8>, Some(&val), req),
+            Ok(ListxattrReply::Count(count)) => {
+                let out = GetxattrOut {
+                    size: count,
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn removexattr<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        name: &CStr,
+    ) -> Result<usize> {
+        match FileSystem::removexattr(self, req.ctx, inode, name) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn opendir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+    ) -> Result<usize> {
+        match FileSystem::opendir(self, req.ctx, inode, flags) {
+            Ok((handle, opts)) => {
+                let out = OpenOut {
+                    fh: handle.map(Into::into).unwrap_or(0),
+                    open_flags: opts.bits(),
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn readdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+    ) -> Result<usize> {
+        // Skip over enough bytes for the header.
+        let mut cursor = req.w.split_at(size_of::<OutHeader>()).unwrap();
+
+        let result = match FileSystem::readdir(self, req.ctx, inode, handle, size, offset) {
+            Ok(mut entries) => {
+                let mut total_written = 0;
+                let mut err = None;
+                while let Some(dirent) = entries.next() {
+                    let remaining = (size as usize).saturating_sub(total_written);
+                    match add_dirent(&mut cursor, remaining, dirent, None) {
+                        // No more space left in the buffer.
+                        Ok(0) => break,
+                        Ok(bytes_written) => {
+                            total_written += bytes_written;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = err {
+                    Err(err)
+                } else {
+                    Ok(total_written)
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        match result {
+            Ok(total_written) => reply_readdir(total_written, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn readdirplus<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        size: u32,
+        offset: u64,
+    ) -> Result<usize> {
+        // Skip over enough bytes for the header.
+        let mut cursor = req.w.split_at(size_of::<OutHeader>()).unwrap();
+
+        // Convert to u64 so we get Copy without having it to require on Self::Inode
+        let inode: u64 = inode.into();
+
+        let result = match FileSystem::readdir(self, req.ctx, inode.into(), handle, size, offset) {
+            Ok(mut entries) => {
+                let mut total_written = 0;
+                let mut err = None;
+                while let Some(dirent) = entries.next() {
+                    let mut entry_inode = None;
+                    match handle_dirent(self, req, inode.into(), dirent).and_then(|(d, e)| {
+                        entry_inode = Some(e.inode);
+                        let remaining = (size as usize).saturating_sub(total_written);
+                        add_dirent(&mut cursor, remaining, d, Some(e))
+                    }) {
+                        Ok(0) => {
+                            // No more space left in the buffer but we need to undo the lookup
+                            // that created the Entry or we will end up with mismatched lookup
+                            // counts.
+                            if let Some(inode) = entry_inode {
+                                FileSystemInlineReply::forget(self, req, inode.into(), 1)?;
+                            }
+                            break;
+                        }
+                        Ok(bytes_written) => {
+                            total_written += bytes_written;
+                        }
+                        Err(e) => {
+                            if let Some(inode) = entry_inode {
+                                FileSystemInlineReply::forget(self, req, inode.into(), 1)?;
+                            }
+
+                            if total_written == 0 {
+                                // We haven't filled any entries yet so we can just propagate
+                                // the error.
+                                err = Some(e);
+                            }
+
+                            // We already filled in some entries. Returning an error now will
+                            // cause lookup count mismatches for those entries so just return
+                            // whatever we already have.
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = err {
+                    Err(err)
+                } else {
+                    Ok(total_written)
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        match result {
+            Ok(total_written) => reply_readdir(total_written, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn fsyncdir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        datasync: bool,
+        handle: Self::Handle,
+    ) -> Result<usize> {
+        match FileSystem::fsyncdir(self, req.ctx, inode, datasync, handle) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn releasedir<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        flags: u32,
+        handle: Self::Handle,
+    ) -> Result<usize> {
+        match FileSystem::releasedir(self, req.ctx, inode, flags, handle) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setupmapping<'a, T: FsCacheReqHandler, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        foffset: u64,
+        len: u64,
+        flags: u64,
+        moffset: u64,
+        vu_req: &mut T,
+    ) -> Result<usize> {
+        match FileSystem::setupmapping(
+            self, req.ctx, inode, handle, foffset, len, flags, moffset, vu_req,
+        ) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn removemapping<'a, T: FsCacheReqHandler, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        requests: Vec<RemovemappingOne>,
+        vu_req: &mut T,
+    ) -> Result<usize> {
+        match FileSystem::removemapping(self, req.ctx, requests, vu_req) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn access<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        mask: u32,
+    ) -> Result<usize> {
+        match FileSystem::access(self, req.ctx, inode, mask) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn lseek<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        offset: u64,
+        whence: u32,
+    ) -> Result<usize> {
+        match FileSystem::lseek(self, req.ctx, inode, handle, offset, whence) {
+            Ok(offset) => {
+                let out = LseekOut { offset };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copyfilerange<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode_in: Self::Inode,
+        handle_in: Self::Handle,
+        offset_in: u64,
+        inode_out: Self::Inode,
+        handle_out: Self::Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u64,
+    ) -> Result<usize> {
+        match FileSystem::copyfilerange(
+            self, req.ctx, inode_in, handle_in, offset_in, inode_out, handle_out, offset_out, len,
+            flags,
+        ) {
+            Ok(count) => {
+                let out = WriteOut {
+                    size: count as u32,
+                    ..Default::default()
+                };
+
+                reply_ok(Some(out), None, req)
+            }
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn syncfs<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+        inode: Self::Inode,
+    ) -> Result<usize> {
+        match FileSystem::syncfs(self, req.ctx, inode) {
+            Ok(()) => reply_ok(None::<u8>, None, req),
+            Err(e) => reply_error(e, req),
+        }
+    }
+
+    fn getlk<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::getlk(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn setlk<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::setlk(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn setlkw<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::setlkw(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn ioctl<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::ioctl(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn bmap<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::bmap(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn poll<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        if let Err(e) = FileSystem::poll(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn notify_reply<'a, W: TypeableWriter<'a>>(
+        &self,
+        req: &mut RequestContext<W>,
+    ) -> Result<usize> {
+        if let Err(e) = FileSystem::notify_reply(self) {
+            reply_error(e, req)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn tmpfile<'a, W: TypeableWriter<'a>>(&self, req: &mut RequestContext<W>) -> Result<usize> {
+        let e = FileSystem::tmpfile(self)
+            .err()
+            .unwrap_or_else(|| panic!("unsupported operation"));
+        reply_error(e, req)
+    }
 }

@@ -8,6 +8,7 @@
 use super::{Reader, Writer};
 use crate::file_traits::FileReadWriteAtVolatile;
 use crate::oslib::WritevFlags;
+use std::fs::File;
 use std::io;
 use vm_memory::VolatileSlice;
 
@@ -123,7 +124,6 @@ impl<'a> io::Write for ReadWrite<'a> {
 
 impl<'a> Reader for ReadWrite<'a> {
     type Error = io::Error;
-    type Bitmap = ();
 
     fn available_bytes(&self) -> usize {
         self.current_len
@@ -133,9 +133,9 @@ impl<'a> Reader for ReadWrite<'a> {
         self.original_len - self.current_len
     }
 
-    fn read_to_at<F: FileReadWriteAtVolatile<()>>(
+    fn read_to_at(
         &mut self,
-        dst: F,
+        dst: &File,
         count: usize,
         off: u64,
         flags: Option<WritevFlags>,
@@ -152,7 +152,6 @@ impl<'a> Reader for ReadWrite<'a> {
 
 impl<'a> Writer for ReadWrite<'a> {
     type Error = io::Error;
-    type Bitmap = ();
 
     fn available_bytes(&self) -> usize {
         self.current_len
@@ -162,12 +161,7 @@ impl<'a> Writer for ReadWrite<'a> {
         self.original_len - self.current_len
     }
 
-    fn write_from_at<F: FileReadWriteAtVolatile<()>>(
-        &mut self,
-        src: F,
-        count: usize,
-        off: u64,
-    ) -> io::Result<usize> {
+    fn write_from_at(&mut self, src: &File, count: usize, off: u64) -> io::Result<usize> {
         let vol_slices: Vec<VolatileSlice<'_, ()>> = self.consume(count).map(Into::into).collect();
         let vol_slices_refs: Vec<&VolatileSlice<'_, ()>> = vol_slices.iter().collect();
         src.read_vectored_at_volatile(&vol_slices_refs, off)

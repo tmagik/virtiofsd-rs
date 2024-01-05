@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
+use std::fs::File;
 use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
 use std::{cmp, io, result};
@@ -255,7 +256,6 @@ impl<'a, B: BitmapSlice> io::Read for Reader<'a, B> {
 
 impl<'a, B: BitmapSlice> super::Reader for Reader<'a, B> {
     type Error = Error;
-    type Bitmap = B;
 
     fn available_bytes(&self) -> usize {
         self.buffer.available_bytes()
@@ -265,9 +265,9 @@ impl<'a, B: BitmapSlice> super::Reader for Reader<'a, B> {
         self.buffer.bytes_consumed()
     }
 
-    fn read_to_at<F: FileReadWriteAtVolatile<B>>(
+    fn read_to_at(
         &mut self,
-        dst: F,
+        dst: &File,
         count: usize,
         off: u64,
         flags: Option<oslib::WritevFlags>,
@@ -369,7 +369,6 @@ impl<'a, B: BitmapSlice> io::Write for Writer<'a, B> {
 
 impl<'a, B: BitmapSlice> super::Writer for Writer<'a, B> {
     type Error = Error;
-    type Bitmap = B;
 
     fn available_bytes(&self) -> usize {
         self.buffer.available_bytes()
@@ -379,12 +378,7 @@ impl<'a, B: BitmapSlice> super::Writer for Writer<'a, B> {
         self.buffer.bytes_consumed()
     }
 
-    fn write_from_at<F: FileReadWriteAtVolatile<B>>(
-        &mut self,
-        src: F,
-        count: usize,
-        off: u64,
-    ) -> io::Result<usize> {
+    fn write_from_at(&mut self, src: &File, count: usize, off: u64) -> io::Result<usize> {
         self.buffer
             .consume(count, |bufs| src.read_vectored_at_volatile(bufs, off))
     }

@@ -35,7 +35,7 @@ use virtio_bindings::bindings::virtio_ring::{
 use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::buffer_io::vring;
 use virtiofsd::dev_fuse::DevFuseServer;
-use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
+use virtiofsd::filesystem::SerializableFileSystem;
 use virtiofsd::fuse_connection::FuseClientConnection;
 use virtiofsd::passthrough::read_only::PassthroughFsRo;
 use virtiofsd::passthrough::{
@@ -43,9 +43,9 @@ use virtiofsd::passthrough::{
 };
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
-use virtiofsd::server::Server;
+use virtiofsd::server::{FileSystemInlineReply, Server};
 use virtiofsd::util::{other_io_error, write_pid_file};
-use virtiofsd::{limits, oslib, Error as VhostUserFsError};
+use virtiofsd::{libfuse, limits, oslib, Error as VhostUserFsError};
 use vm_memory::{
     ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap, Le32,
 };
@@ -131,7 +131,7 @@ impl convert::From<Error> for io::Error {
     }
 }
 
-struct VhostUserFsThread<F: FileSystem + Send + Sync + 'static> {
+struct VhostUserFsThread<F: FileSystemInlineReply + Send + Sync + 'static> {
     mem: Option<LoggedMemoryAtomic>,
     kill_evt: EventFd,
     server: Arc<Server<F>>,
@@ -141,7 +141,7 @@ struct VhostUserFsThread<F: FileSystem + Send + Sync + 'static> {
     pool: Option<ThreadPool>,
 }
 
-impl<F: FileSystem + Send + Sync + 'static> Clone for VhostUserFsThread<F> {
+impl<F: FileSystemInlineReply + Send + Sync + 'static> Clone for VhostUserFsThread<F> {
     fn clone(&self) -> Self {
         VhostUserFsThread {
             mem: self.mem.clone(),
@@ -154,7 +154,9 @@ impl<F: FileSystem + Send + Sync + 'static> Clone for VhostUserFsThread<F> {
     }
 }
 
-impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsThread<F> {
+impl<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static>
+    VhostUserFsThread<F>
+{
     fn new(fs: F, thread_pool_size: usize) -> Result<Self> {
         let pool = if thread_pool_size > 0 {
             // Test that unshare(CLONE_FS) works, it will be called for each thread.
@@ -419,14 +421,17 @@ struct PremigrationThread {
     cancel: Arc<AtomicBool>,
 }
 
-struct VhostUserFsBackend<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> {
+struct VhostUserFsBackend<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static>
+{
     thread: RwLock<VhostUserFsThread<F>>,
     premigration_thread: Mutex<Option<PremigrationThread>>,
     migration_thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
     tag: Option<String>,
 }
 
-impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
+impl<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static>
+    VhostUserFsBackend<F>
+{
     fn new(fs: F, thread_pool_size: usize, tag: Option<String>) -> Result<Self> {
         let thread = RwLock::new(VhostUserFsThread::new(fs, thread_pool_size)?);
         Ok(VhostUserFsBackend {
@@ -438,7 +443,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
     }
 }
 
-impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBackend
+impl<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static> VhostUserBackend
     for VhostUserFsBackend<F>
 {
     type Bitmap = BitmapMmapRegion;
@@ -601,7 +606,9 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
     }
 }
 
-impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
+impl<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static>
+    VhostUserFsBackend<F>
+{
     fn do_set_device_state_fd(
         &self,
         direction: VhostTransferStateDirection,
@@ -1012,6 +1019,43 @@ struct Opt {
     /// This parameter is ignored on the destination side.
     #[arg(long = "migration-confirm-paths")]
     migration_confirm_paths: bool,
+
+    #[arg(long, default_value = "passthrough")]
+    driver: Driver,
+}
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+enum Driver {
+    #[default]
+    Passthrough,
+    Hello,
+    Sshfs,
+    Archivemount,
+}
+
+impl FromStr for Driver {
+    type Err = &'static str;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "passthrough" => Ok(Driver::Passthrough),
+            "hello" => Ok(Driver::Hello),
+            "sshfs" => Ok(Driver::Sshfs),
+            "archivemount" => Ok(Driver::Archivemount),
+            _ => Err("Unknown driver"),
+        }
+    }
+}
+
+impl fmt::Display for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Driver::Passthrough => "passthrough",
+            Driver::Hello => "hello",
+            Driver::Sshfs => "sshfs",
+            Driver::Archivemount => "archivemount",
+        };
+        write!(f, "{s}")
+    }
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1121,14 +1165,14 @@ fn set_default_logger(log_level: LevelFilter) {
     env_logger::init();
 }
 
-fn initialize_logging(opt: &Opt) {
-    let log_level = if opt.compat_debug {
+fn initialize_logging(log_level: LevelFilter, force_debug: bool, syslog: bool) {
+    let log_level = if force_debug {
         LevelFilter::Debug
     } else {
-        opt.log_level
+        log_level
     };
 
-    if opt.syslog {
+    if syslog {
         if let Err(e) = syslog::init(syslog::Facility::LOG_USER, log_level, None) {
             set_default_logger(log_level);
             warn!("can't enable syslog: {}", e);
@@ -1253,6 +1297,44 @@ fn has_noatime_capability() -> bool {
 }
 
 fn main() {
+    let mut args = std::env::args();
+    let mut driver = Driver::default();
+    // FIXME: Errors surely can be done more nicely, look at compat parsing
+    while let Some(arg) = args.next() {
+        if arg == "--driver" {
+            let driver_name = args.next().unwrap_or("".into());
+            driver = match Driver::from_str(&driver_name) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{driver_name}: {e}");
+                    process::exit(1);
+                }
+            };
+        } else {
+            let mut split = arg.splitn(2, '=');
+            let key = split.next().unwrap();
+            if key == "--driver" {
+                let driver_name = split.next().unwrap_or("");
+                driver = match Driver::from_str(driver_name) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("{driver_name}: {e}");
+                        process::exit(1);
+                    }
+                };
+            }
+        }
+    }
+
+    match driver {
+        Driver::Passthrough => run_passthrough(),
+        Driver::Hello => run_libfuse_fs(libfuse::create_hello),
+        Driver::Sshfs => run_libfuse_fs(libfuse::create_sshfs),
+        Driver::Archivemount => run_libfuse_fs(libfuse::create_archivemount),
+    }
+}
+
+fn run_passthrough() {
     let opt = parse_compat(Opt::parse());
 
     // Enable killpriv_v2 only if user explicitly asked for it by using
@@ -1264,10 +1346,10 @@ fn main() {
 
     if opt.print_capabilities {
         print_capabilities();
-        return;
+        process::exit(0);
     }
 
-    initialize_logging(&opt);
+    initialize_logging(opt.log_level, opt.compat_debug, opt.syslog);
     set_signal_handlers();
 
     let shared_dir = match opt.shared_dir.as_ref() {
@@ -1312,89 +1394,7 @@ fn main() {
         CachePolicy::Always => Duration::from_secs(86400),
     };
 
-    let umask = if opt.socket_group.is_some() {
-        libc::S_IROTH | libc::S_IWOTH | libc::S_IXOTH
-    } else {
-        libc::S_IRGRP
-            | libc::S_IWGRP
-            | libc::S_IXGRP
-            | libc::S_IROTH
-            | libc::S_IWOTH
-            | libc::S_IXOTH
-    };
-
-    // We need to keep _pid_file around because it maintains a lock on the pid file
-    // that prevents another daemon from using the same pid file.
-    let (fuse_con, socket_path, _pid_file) = match (opt.fd.as_ref(), opt.mountpoint.as_ref()) {
-        (Some(_), Some(_)) => unreachable!(), // guaranteed by clippy
-        (Some(fd), None) => (FuseClientConnection::new_vhost_user_fd(*fd), None, None),
-        (None, Some(mp)) => {
-            // Use same size for max_read and max_write (`MAX_BUFFER_SIZE`)
-            let con = DevFuseServer::new(opt.readonly, virtiofsd::server::MAX_BUFFER_SIZE as usize);
-            let fuse_con = FuseClientConnection::new_dev_fuse(con, mp).unwrap_or_else(|error| {
-                error!("{error}");
-                process::exit(1);
-            });
-            (fuse_con, None, None)
-        }
-        (None, None) => {
-            // Set umask to ensure the socket is created with the right permissions
-            let _umask_guard = oslib::ScopedUmask::new(umask);
-
-            let socket = opt.socket_path.as_ref().unwrap_or_else(|| {
-                warn!("use of deprecated parameter '--socket': Please use the '--socket-path' option instead");
-                opt.socket.as_ref().unwrap() // safe to unwrap because clap ensures either --socket or --socket-path are passed
-            });
-
-            let socket_parent_dir = Path::new(socket).parent().unwrap_or_else(|| {
-                error!("Invalid socket file name");
-                process::exit(1);
-            });
-
-            if !socket_parent_dir.as_os_str().is_empty() && !socket_parent_dir.exists() {
-                error!(
-                    "{} does not exist or is not a directory",
-                    socket_parent_dir.to_string_lossy()
-                );
-                process::exit(1);
-            }
-
-            let pid_file_name = socket.to_owned() + ".pid";
-            let pid_file_path = Path::new(pid_file_name.as_str());
-            let pid_file = write_pid_file(pid_file_path).unwrap_or_else(|error| {
-                error!("Error creating pid file '{}': {}", pid_file_name, error);
-                process::exit(1);
-            });
-
-            let fuse_con =
-                FuseClientConnection::new_vhost_user_path(socket).unwrap_or_else(|error| {
-                    error!("Error creating listener: {}", error);
-                    process::exit(1);
-                });
-
-            (fuse_con, Some(socket.clone()), Some(pid_file))
-        }
-    };
-
-    if let Some(group_name) = opt.socket_group {
-        let c_name = CString::new(group_name).expect("invalid group name");
-        let group = unsafe { libc::getgrnam(c_name.as_ptr()) };
-        if group.is_null() {
-            error!("Couldn't resolve the group name specified for the socket path");
-            process::exit(1);
-        }
-
-        // safe to unwrap because clap ensures --socket-group can't be specified alongside --fd
-        let c_socket_path = CString::new(socket_path.unwrap()).expect("invalid socket path");
-        let ret = unsafe { libc::chown(c_socket_path.as_ptr(), u32::MAX, (*group).gr_gid) };
-        if ret != 0 {
-            error!(
-                "Couldn't set up the group for the socket path: {}",
-                std::io::Error::last_os_error()
-            );
-            process::exit(1);
-        }
-    }
+    let (fuse_con, _pid_file) = create_listener(&opt);
 
     limits::setup_rlimit_nofile(opt.rlimit_nofile).unwrap_or_else(|error| {
         error!("Error increasing number of open files: {}", error);
@@ -1475,7 +1475,7 @@ fn main() {
 }
 
 // Use a generic function for the main loop so we don't need to use Box<dyn FileSystem>
-fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static>(
+fn run_generic_fs<F: FileSystemInlineReply + SerializableFileSystem + Send + Sync + 'static>(
     fs: F,
     fuse_con: FuseClientConnection,
     thread_pool_size: usize,
@@ -1531,5 +1531,234 @@ fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static
                 process::exit(1);
             }
         }
+    }
+}
+
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "virtiofsd",
+    about = "Launch a virtiofsd backend.",
+    version,
+    args_override_self = true,
+    trailing_var_arg = true
+)]
+struct BaseOpt {
+    #[arg(long)]
+    driver: Driver,
+
+    #[arg(long, value_parser = parse_tag)]
+    tag: Option<String>,
+
+    #[arg(long, required_unless_present_any = &["fd", "socket_path", "print_capabilities", "mountpoint"])]
+    socket: Option<String>,
+
+    #[arg(long = "socket-path", required_unless_present_any = &["fd", "socket", "print_capabilities", "mountpoint"])]
+    socket_path: Option<String>,
+
+    #[arg(long = "socket-group", conflicts_with_all = &["fd", "print_capabilities", "mountpoint"])]
+    socket_group: Option<String>,
+
+    #[arg(long, required_unless_present_any = &["socket", "socket_path", "print_capabilities", "mountpoint"], conflicts_with_all = &["socket_path", "socket", "mountpoint"])]
+    fd: Option<RawFd>,
+
+    #[arg(long, required_unless_present_any = &["socket", "socket_path", "fd", "print_capabilities"], conflicts_with_all = &["socket", "socket_path", "fd", "tag"])]
+    mountpoint: Option<String>,
+
+    #[arg(long)]
+    readonly: bool,
+
+    #[arg(long = "print-capabilities")]
+    print_capabilities: bool,
+
+    #[arg(long = "log-level", default_value = "info")]
+    log_level: LevelFilter,
+
+    #[arg(long)]
+    syslog: bool,
+
+    #[arg(hide = true, allow_hyphen_values = true)]
+    additional_args: Vec<String>,
+}
+
+fn run_libfuse_fs<
+    E: std::fmt::Display,
+    F: FnOnce(Vec<String>) -> std::result::Result<libfuse::FuseLowlevelFs, E>,
+>(
+    fs_init: F,
+) {
+    let opt = BaseOpt::parse();
+
+    initialize_logging(opt.log_level, false, opt.syslog);
+    set_signal_handlers();
+
+    let (fuse_con, _pid_file) = create_listener(&opt);
+
+    let mut fuse_args = opt.additional_args;
+    fuse_args.insert(0, opt.driver.to_string());
+
+    let fs = match fs_init(fuse_args) {
+        Ok(fs) => fs,
+        Err(err) => {
+            error!("Initializing filesystem driver: {err}");
+            process::exit(1);
+        }
+    };
+
+    run_generic_fs(fs, fuse_con, 0, opt.tag);
+}
+
+// FIXME: Would be better to have e.g. `Opt.common: BaseOpt` and pass `&BaseOpt` here, but who
+// knows whether clap can do that.
+fn create_listener<O: ListenerOpts>(opt: &O) -> (FuseClientConnection, Option<std::fs::File>) {
+    let umask = if opt.get_socket_group().is_some() {
+        libc::S_IROTH | libc::S_IWOTH | libc::S_IXOTH
+    } else {
+        libc::S_IRGRP
+            | libc::S_IWGRP
+            | libc::S_IXGRP
+            | libc::S_IROTH
+            | libc::S_IWOTH
+            | libc::S_IXOTH
+    };
+
+    // We need to keep _pid_file around because it maintains a lock on the pid file
+    // that prevents another daemon from using the same pid file.
+    let (fuse_con, socket_path, pid_file) = match (opt.get_fd(), opt.get_mountpount()) {
+        (Some(_), Some(_)) => unreachable!(), // guaranteed by clippy
+        (Some(fd), None) => (FuseClientConnection::new_vhost_user_fd(*fd), None, None),
+        (None, Some(mp)) => {
+            // Use same size for max_read and max_write (`MAX_BUFFER_SIZE`)
+            let con = DevFuseServer::new(
+                opt.get_readonly(),
+                virtiofsd::server::MAX_BUFFER_SIZE as usize,
+            );
+            let fuse_con = FuseClientConnection::new_dev_fuse(con, mp).unwrap_or_else(|error| {
+                error!("{error}");
+                process::exit(1);
+            });
+            (fuse_con, None, None)
+        }
+        (None, None) => {
+            // Set umask to ensure the socket is created with the right permissions
+            let _umask_guard = oslib::ScopedUmask::new(umask);
+
+            let socket = opt.get_socket_path().unwrap_or_else(|| {
+                warn!("use of deprecated parameter '--socket': Please use the '--socket-path' option instead");
+                opt.get_socket().unwrap() // safe to unwrap because clap ensures either --socket or --socket-path are passed
+            });
+
+            let socket_parent_dir = Path::new(socket).parent().unwrap_or_else(|| {
+                error!("Invalid socket file name");
+                process::exit(1);
+            });
+
+            if !socket_parent_dir.as_os_str().is_empty() && !socket_parent_dir.exists() {
+                error!(
+                    "{} does not exist or is not a directory",
+                    socket_parent_dir.to_string_lossy()
+                );
+                process::exit(1);
+            }
+
+            let pid_file_name = socket.to_owned() + ".pid";
+            let pid_file_path = Path::new(pid_file_name.as_str());
+            let pid_file = write_pid_file(pid_file_path).unwrap_or_else(|error| {
+                error!("Error creating pid file '{}': {}", pid_file_name, error);
+                process::exit(1);
+            });
+
+            let fuse_con =
+                FuseClientConnection::new_vhost_user_path(socket).unwrap_or_else(|error| {
+                    error!("Error creating listener: {}", error);
+                    process::exit(1);
+                });
+
+            (fuse_con, Some(socket.clone()), Some(pid_file))
+        }
+    };
+
+    if let Some(group_name) = opt.get_socket_group() {
+        let c_name = CString::new(group_name.as_bytes()).expect("invalid group name");
+        let group = unsafe { libc::getgrnam(c_name.as_ptr()) };
+        if group.is_null() {
+            error!("Couldn't resolve the group name specified for the socket path");
+            process::exit(1);
+        }
+
+        // safe to unwrap because clap ensures --socket-group can't be specified alongside --fd
+        let c_socket_path = CString::new(socket_path.unwrap()).expect("invalid socket path");
+        let ret = unsafe { libc::chown(c_socket_path.as_ptr(), u32::MAX, (*group).gr_gid) };
+        if ret != 0 {
+            error!(
+                "Couldn't set up the group for the socket path: {}",
+                std::io::Error::last_os_error()
+            );
+            process::exit(1);
+        }
+    }
+
+    (fuse_con, pid_file)
+}
+
+// FIXME: All needs to go
+trait ListenerOpts {
+    fn get_socket_group(&self) -> Option<&String>;
+    fn get_fd(&self) -> Option<&RawFd>;
+    fn get_mountpount(&self) -> Option<&String>;
+    fn get_readonly(&self) -> bool;
+    // If this were to stay, these two must be one function that incorporates the warning
+    fn get_socket_path(&self) -> Option<&String>;
+    fn get_socket(&self) -> Option<&String>;
+}
+
+impl ListenerOpts for Opt {
+    fn get_socket_group(&self) -> Option<&String> {
+        self.socket_group.as_ref()
+    }
+
+    fn get_fd(&self) -> Option<&RawFd> {
+        self.fd.as_ref()
+    }
+
+    fn get_mountpount(&self) -> Option<&String> {
+        self.mountpoint.as_ref()
+    }
+
+    fn get_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    fn get_socket_path(&self) -> Option<&String> {
+        self.socket_path.as_ref()
+    }
+
+    fn get_socket(&self) -> Option<&String> {
+        self.socket.as_ref()
+    }
+}
+
+impl ListenerOpts for BaseOpt {
+    fn get_socket_group(&self) -> Option<&String> {
+        self.socket_group.as_ref()
+    }
+
+    fn get_fd(&self) -> Option<&RawFd> {
+        self.fd.as_ref()
+    }
+
+    fn get_mountpount(&self) -> Option<&String> {
+        self.mountpoint.as_ref()
+    }
+
+    fn get_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    fn get_socket_path(&self) -> Option<&String> {
+        self.socket_path.as_ref()
+    }
+
+    fn get_socket(&self) -> Option<&String> {
+        self.socket.as_ref()
     }
 }

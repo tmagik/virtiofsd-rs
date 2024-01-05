@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::convert::TryFrom;
+use std::convert::{TryFrom, TryInto};
 use std::mem;
 
 use crate::macros::enum_value;
@@ -599,6 +599,30 @@ unsafe impl ByteValued for Attr {}
 impl From<libc::stat64> for Attr {
     fn from(st: libc::stat64) -> Attr {
         Attr::with_flags(st, 0)
+    }
+}
+
+impl From<&libc::stat> for Attr {
+    #[allow(clippy::useless_conversion)]
+    fn from(st: &libc::stat) -> Attr {
+        Attr {
+            ino: st.st_ino.try_into().unwrap(),
+            size: st.st_size.try_into().unwrap(),
+            blocks: st.st_blocks.try_into().unwrap(),
+            atime: st.st_atime.try_into().unwrap(),
+            mtime: st.st_mtime.try_into().unwrap(),
+            ctime: st.st_ctime.try_into().unwrap(),
+            atimensec: st.st_atime_nsec.try_into().unwrap(),
+            mtimensec: st.st_mtime_nsec.try_into().unwrap(),
+            ctimensec: st.st_ctime_nsec.try_into().unwrap(),
+            mode: st.st_mode.try_into().unwrap(),
+            nlink: st.st_nlink.try_into().unwrap(),
+            uid: st.st_uid.try_into().unwrap(),
+            gid: st.st_gid.try_into().unwrap(),
+            rdev: st.st_rdev.try_into().unwrap(),
+            blksize: st.st_blksize.try_into().unwrap(),
+            flags: 0,
+        }
     }
 }
 

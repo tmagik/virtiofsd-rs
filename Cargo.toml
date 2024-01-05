@@ -34,5 +34,9 @@ virtio-queue = "0.12.0"
 vmm-sys-util = "0.12.1"
 syslog = "6.1"
 
+[build-dependencies]
+cc = "1.0"
+pkg-config = "0.3.28"
+
 [profile.release]
 lto = true

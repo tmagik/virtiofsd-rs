@@ -13,6 +13,7 @@ pub mod fs_cache_req_handler;
 pub mod fuse;
 pub mod fuse_connection;
 pub mod idmap;
+pub mod libfuse;
 pub mod limits;
 pub mod macros;
 pub mod oslib;
@@ -47,6 +48,22 @@ pub enum Error {
     InvalidXattrSize((u32, usize)),
     /// One or more extensions are missing.
     MissingExtension,
+}
+
+impl Error {
+    pub fn raw_os_error(&self) -> i32 {
+        match self {
+            Error::DecodeMessage(err) => err.raw_os_error().unwrap_or(libc::EINVAL),
+            Error::EncodeMessage(err) => err.raw_os_error().unwrap_or(libc::EINVAL),
+            Error::FlushMessage(err) => err.raw_os_error().unwrap_or(libc::EIO),
+            Error::MissingParameter => libc::EINVAL,
+            Error::InvalidCString(_) => libc::EINVAL,
+            Error::InvalidCString2(_) => libc::EINVAL,
+            Error::InvalidHeaderLength => libc::EINVAL,
+            Error::InvalidXattrSize(_) => libc::EINVAL,
+            Error::MissingExtension => libc::EINVAL,
+        }
+    }
 }
 
 impl error::Error for Error {}

@@ -5,8 +5,7 @@
 // Provide functionality to connect virtiofsd to /dev/fuse (i.e. not using virtio-fs).
 
 use crate::buffer_io::buffer;
-use crate::filesystem::FileSystem;
-use crate::server::{self, Server};
+use crate::server::{self, FileSystemInlineReply, Server};
 use crate::{fuse, util};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -68,7 +67,7 @@ impl DevFuseServer {
 
     /// Indefinitely fetch FUSE requests, hand them to `fs` for processing, and return them to the
     /// FUSE kernel driver.
-    pub fn request_loop<F: FileSystem + Sync>(&mut self, fs: F) -> crate::Result<()> {
+    pub fn request_loop<F: FileSystemInlineReply + Sync>(&mut self, fs: F) -> crate::Result<()> {
         let Some(mut dev_fuse_fd) = self.dev_fuse_fd.as_ref() else {
             return Err(crate::Error::DecodeMessage(io::Error::other("Not mounted")));
         };
