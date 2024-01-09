@@ -2434,8 +2434,8 @@ _ar_utimens(const char *path, const struct timespec tv[2], struct fuse_file_info
 		/* file is a symlink, recurse into it */
 		return _ar_utimens(archive_entry_symlink(node->entry), tv, fi);
 	}
-	archive_entry_set_atime(node->entry, tv[0].tv_sec, 0);
-	archive_entry_set_mtime(node->entry, tv[1].tv_nsec, 0);
+	archive_entry_set_atime(node->entry, tv[0].tv_sec, tv[0].tv_nsec);
+	archive_entry_set_mtime(node->entry, tv[1].tv_sec, tv[1].tv_nsec);
 	archiveModified = 1;
 	return 0;
 }
