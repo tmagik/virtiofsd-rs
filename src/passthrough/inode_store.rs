@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub type Inode = u64;
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct InodeIds {
     pub ino: libc::ino64_t,
     pub dev: libc::dev_t,
@@ -81,6 +81,7 @@ impl<'a> InodeData {
                 let file = h.open(libc::O_PATH)?;
                 Ok(InodeFile::Owned(file))
             }
+            FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
         }
     }
 
@@ -104,6 +105,7 @@ impl<'a> InodeData {
                 let new_file = h.open(flags)?;
                 Ok(InodeFile::Owned(new_file))
             }
+            FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
         }
     }
 }
@@ -264,6 +266,7 @@ impl RwLockInodeStoreHelpers for Arc<RwLock<InodeStore>> {
         let handle = match &inode_data.file_or_handle {
             FileOrHandle::File(_) => None,
             FileOrHandle::Handle(handle) => Some(handle.inner()),
+            FileOrHandle::Invalid(_) => None,
         };
         if let Ok(inode) = locked.do_claim_inode(self, handle, &inode_data.ids) {
             return inode;

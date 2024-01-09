@@ -27,6 +27,7 @@ pub struct OpenableFileHandle {
 pub enum FileOrHandle {
     File(File),
     Handle(OpenableFileHandle),
+    Invalid(Arc<io::Error>),
 }
 
 impl FileHandle {

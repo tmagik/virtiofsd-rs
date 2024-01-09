@@ -5,10 +5,14 @@
 use crate::fuse;
 use crate::passthrough::device_state::preserialization::HandleMigrationInfo;
 use crate::passthrough::device_state::serialized;
-use crate::passthrough::inode_store::{InodeData, InodeIds, InodeStore, StrongInodeReference};
+use crate::passthrough::inode_store::{
+    Inode as InodeId, InodeData, InodeIds, InodeStore, StrongInodeReference,
+};
 use crate::passthrough::stat::statx;
 use crate::passthrough::util::openat;
-use crate::passthrough::{FileOrHandle, HandleData, PassthroughFs};
+use crate::passthrough::{
+    FileOrHandle, HandleData, HandleDataFile, OnRestoreError, PassthroughFs, StatExt,
+};
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::io;
@@ -120,6 +124,52 @@ impl serialized::NegotiatedOpts {
 }
 
 impl serialized::Inode {
+    fn deserialize_path(
+        fs: &PassthroughFs,
+        parent: &InodeId,
+        filename: &str,
+    ) -> io::Result<Option<(StatExt, FileOrHandle)>> {
+        let parent_data = match fs.inodes.read().unwrap().get(parent).map(Arc::clone) {
+            Some(data) => data,
+            None => return Ok(None), // Defer deserialization until `parent` is present
+        };
+
+        // Safe because the migration source guarantees that this reference is included in
+        // the parent node's refcount.  Once we have deserialized this inode, we must drop
+        // that reference, and dropping this object will achieve that.
+        let parent_ref =
+            unsafe { StrongInodeReference::new_no_increment(parent_data, Arc::clone(&fs.inodes)) };
+
+        let parent_fd = parent_ref.get().get_file()?;
+        let fd = openat(
+            &parent_fd,
+            filename,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "Opening {{fd:{}}}/{}: {}",
+                    parent_fd.as_raw_fd(),
+                    filename,
+                    err
+                ),
+            )
+        })?;
+
+        let st = statx(&fd, None)?;
+        let handle = fs.get_file_handle_opt(&fd, &st)?;
+
+        let file_or_handle = if let Some(h) = handle.as_ref() {
+            FileOrHandle::Handle(fs.make_file_handle_openable(h)?)
+        } else {
+            FileOrHandle::File(fd)
+        };
+
+        Ok(Some((st, file_or_handle)))
+    }
+
     /// Deserialize this inode into `fs`'s inode store.  Return `Ok(true)` on success, `Err(_)` on
     /// error, and `Ok(false)` when there is a dependency to another inode that has not yet been
     /// deserialized, so deserialization should be re-attempted later.
@@ -147,47 +197,26 @@ impl serialized::Inode {
 
             serialized::InodeLocation::Path { parent, filename } => {
                 assert!(self.id != fuse::ROOT_ID);
-
-                let parent_data = match fs.inodes.read().unwrap().get(parent).map(Arc::clone) {
-                    Some(data) => data,
-                    None => return Ok(false), // Defer deserialization until `parent` is present
-                };
-
-                // Safe because the migration source guarantees that this reference is included in
-                // the parent node's refcount.  Once we have deserialized this inode, we must drop
-                // that reference, and dropping this object will achieve that.
-                let parent_ref = unsafe {
-                    StrongInodeReference::new_no_increment(parent_data, Arc::clone(&fs.inodes))
-                };
-
-                let parent_fd = parent_ref.get().get_file()?;
-                let fd = openat(
-                    &parent_fd,
-                    filename,
-                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-                .map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "Opening {{fd:{}}}/{}: {}",
-                            parent_fd.as_raw_fd(),
-                            filename,
-                            err
-                        ),
-                    )
-                })?;
-
-                let st = statx(&fd, None)?;
-                let handle = fs.get_file_handle_opt(&fd, &st)?;
-
-                let file_or_handle = if let Some(h) = handle.as_ref() {
-                    FileOrHandle::Handle(fs.make_file_handle_openable(h)?)
-                } else {
-                    FileOrHandle::File(fd)
-                };
-
-                (st, file_or_handle)
+                match Self::deserialize_path(fs, parent, filename) {
+                    Ok(Some(x)) => x,
+                    Ok(None) => return Ok(false), // defer
+                    Err(err) => match fs.cfg.on_restore_error {
+                        OnRestoreError::Abort => return Err(err),
+                        OnRestoreError::GuestError => {
+                            warn!("Invalid inode {} indexed: {}", self.id, err);
+                            let inode_data = InodeData {
+                                inode: self.id,
+                                file_or_handle: FileOrHandle::Invalid(Arc::new(err)),
+                                refcount: AtomicU64::new(self.refcount),
+                                ids: Default::default(),
+                                mode: Default::default(),
+                                migration_info: Default::default(),
+                            };
+                            fs.inodes.write().unwrap().insert(Arc::new(inode_data));
+                            return Ok(true);
+                        }
+                    },
+                }
             }
         };
 
@@ -218,10 +247,21 @@ impl serialized::Handle {
                 format!("Inode {} not found", self.inode),
             )
         })?;
+        if let FileOrHandle::Invalid(err) = &inode.file_or_handle {
+            warn!(
+                "Invalid inode {} ({}) is open in guest (handle {})",
+                self.inode, err, self.id
+            );
+        }
 
         let (file, migration_info) = match self.source {
             serialized::HandleSource::OpenInode { flags } => {
-                let file = inode.open_file(flags, &fs.proc_self_fd)?.into_file()?;
+                let file = match &inode.file_or_handle {
+                    FileOrHandle::Invalid(err) => HandleDataFile::Invalid(Arc::clone(err)),
+                    _ => HandleDataFile::File(RwLock::new(
+                        inode.open_file(flags, &fs.proc_self_fd)?.into_file()?,
+                    )),
+                };
                 let migration_info = HandleMigrationInfo::OpenInode { flags };
                 (file, migration_info)
             }
@@ -229,7 +269,7 @@ impl serialized::Handle {
 
         let handle_data = HandleData {
             inode: self.inode,
-            file: RwLock::new(file),
+            file,
             migration_info,
         };
         fs.handles

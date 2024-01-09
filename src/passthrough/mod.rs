@@ -46,9 +46,14 @@ const EMPTY_CSTR: &[u8] = b"\0";
 
 type Handle = u64;
 
+enum HandleDataFile {
+    File(RwLock<File>),
+    Invalid(Arc<io::Error>),
+}
+
 struct HandleData {
     inode: Inode,
-    file: RwLock<File>,
+    file: HandleDataFile,
 
     // On migration, must be set when we serialize our internal state to send it to the
     // destination.  As long as `HandleMigrationInfo::new()` is cheap, we may as well
@@ -135,6 +140,32 @@ pub enum InodeFileHandlesMode {
 
     /// Always use file handles, never fall back to `O_PATH` file descriptors.
     Mandatory,
+}
+
+/// What to do when restoring our internal state fails (on the migration destination)
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum OnRestoreError {
+    /// Whenever any failure occurs, return a hard error to the vhost-user front-end (e.g.  QEMU),
+    /// aborting migration.
+    #[default]
+    Abort,
+
+    /// Let migration finish, but the guest will be unable to access any of the files that were
+    /// failed to be found/opened, receiving only errors.
+    GuestError,
+}
+
+impl FromStr for OnRestoreError {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "abort" => Ok(OnRestoreError::Abort),
+            "guest-error" => Ok(OnRestoreError::GuestError),
+
+            _ => Err("invalid on-restore-error value"),
+        }
+    }
 }
 
 /// Options that configure the behavior of the file system.
@@ -272,6 +303,11 @@ pub struct Config {
     /// If `clean_noatime` is true automatically clean up O_NOATIME flag to prevent potential
     /// permission errors.
     pub clean_noatime: bool,
+
+    /// Defines what happens when restoring our internal state on the destination fails.
+    ///
+    /// The default is `Abort`.
+    pub on_restore_error: OnRestoreError,
 }
 
 impl Default for Config {
@@ -296,6 +332,7 @@ impl Default for Config {
             posix_acl: false,
             security_label: false,
             clean_noatime: true,
+            on_restore_error: OnRestoreError::Abort,
         }
     }
 }
@@ -780,24 +817,23 @@ impl PassthroughFs {
             flags &= !(libc::O_NOATIME as u32)
         }
 
-        let file = RwLock::new({
+        let file = {
             let _killpriv_guard = if self.cfg.killpriv_v2 && kill_priv {
                 drop_effective_cap("FSETID")?
             } else {
                 None
             };
             self.open_inode(inode, flags as i32)?
-        });
+        };
 
         if flags & (libc::O_TRUNC as u32) != 0 {
-            let file = file.read().expect("poisoned lock");
             self.clear_file_capabilities(file.as_raw_fd(), false)?;
         }
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
-            file,
+            file: file.into(),
             migration_info: HandleMigrationInfo::new(flags as i32),
         };
 
@@ -1393,7 +1429,7 @@ impl FileSystem for PassthroughFs {
         // Since we are going to work with the kernel offset, we have to acquire the file
         // lock for both the `lseek64` and `getdents64` syscalls to ensure that no other
         // thread changes the kernel offset while we are using it.
-        let dir = data.file.write().unwrap();
+        let dir = data.file.get()?.write().unwrap();
 
         ReadDir::new(&*dir, offset as libc::off64_t, buf)
     }
@@ -1476,14 +1512,14 @@ impl FileSystem for PassthroughFs {
             }
             Ok(fd) => {
                 // Safe because we just opened this fd.
-                let file = RwLock::new(unsafe { File::from_raw_fd(fd) });
+                let file = unsafe { File::from_raw_fd(fd) };
 
                 let entry = self.do_lookup(parent, name)?;
 
                 let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 let data = HandleData {
                     inode: entry.inode,
-                    file,
+                    file: file.into(),
                     migration_info: HandleMigrationInfo::new(flags as i32),
                 };
 
@@ -1558,7 +1594,7 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because write_from uses preadv64, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.file.get()?.read().unwrap();
         w.write_from(&f, size as usize, offset)
     }
 
@@ -1579,7 +1615,7 @@ impl FileSystem for PassthroughFs {
 
         // This is safe because read_to uses `pwritev2(2)`, so the underlying file descriptor
         // offset is not affected by this operation.
-        let f = data.file.read().unwrap();
+        let f = data.file.get()?.read().unwrap();
 
         {
             let _killpriv_guard = if self.cfg.killpriv_v2 && kill_priv {
@@ -1647,7 +1683,7 @@ impl FileSystem for PassthroughFs {
         let data = if let Some(handle) = handle {
             let hd = self.find_handle(handle, inode)?;
 
-            let fd = hd.file.write().unwrap().as_raw_fd();
+            let fd = hd.file.get()?.write().unwrap().as_raw_fd();
             Data::Handle(hd, fd)
         } else {
             let pathname = CString::new(format!("{}", inode_file.as_raw_fd()))
@@ -2020,7 +2056,7 @@ impl FileSystem for PassthroughFs {
         // behavior by doing the same thing (dup-ing the fd and then immediately closing it). Safe
         // because this doesn't modify any memory and we check the return values.
         unsafe {
-            let newfd = libc::dup(data.file.write().unwrap().as_raw_fd());
+            let newfd = libc::dup(data.file.get()?.write().unwrap().as_raw_fd());
             if newfd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -2036,7 +2072,7 @@ impl FileSystem for PassthroughFs {
     fn fsync(&self, _ctx: Context, inode: Inode, datasync: bool, handle: Handle) -> io::Result<()> {
         let data = self.find_handle(handle, inode)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.file.get()?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {
@@ -2403,7 +2439,7 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<()> {
         let data = self.find_handle(handle, inode)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.file.get()?.write().unwrap().as_raw_fd();
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {
             libc::fallocate64(
@@ -2430,7 +2466,7 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<u64> {
         let data = self.find_handle(handle, inode)?;
 
-        let fd = data.file.write().unwrap().as_raw_fd();
+        let fd = data.file.get()?.write().unwrap().as_raw_fd();
 
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::lseek(fd, offset as libc::off64_t, whence as libc::c_int) };
@@ -2456,12 +2492,12 @@ impl FileSystem for PassthroughFs {
         let data_in = self.find_handle(handle_in, inode_in)?;
 
         // Take just a read lock as we're not going to alter the file descriptor offset.
-        let fd_in = data_in.file.read().unwrap().as_raw_fd();
+        let fd_in = data_in.file.get()?.read().unwrap().as_raw_fd();
 
         let data_out = self.find_handle(handle_out, inode_out)?;
 
         // Take just a read lock as we're not going to alter the file descriptor offset.
-        let fd_out = data_out.file.read().unwrap().as_raw_fd();
+        let fd_out = data_out.file.get()?.read().unwrap().as_raw_fd();
 
         // Safe because this will only modify `offset_in` and `offset_out` and we check
         // the return value.
@@ -2496,5 +2532,20 @@ impl FileSystem for PassthroughFs {
         } else {
             Ok(())
         }
+    }
+}
+
+impl HandleDataFile {
+    fn get(&self) -> io::Result<&'_ RwLock<File>> {
+        match self {
+            HandleDataFile::File(file) => Ok(file),
+            HandleDataFile::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
+        }
+    }
+}
+
+impl From<File> for HandleDataFile {
+    fn from(file: File) -> Self {
+        HandleDataFile::File(RwLock::new(file))
     }
 }
