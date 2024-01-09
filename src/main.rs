@@ -1031,6 +1031,7 @@ enum Driver {
     Hello,
     Sshfs,
     Archivemount,
+    Nfs,
 }
 
 impl FromStr for Driver {
@@ -1041,6 +1042,7 @@ impl FromStr for Driver {
             "hello" => Ok(Driver::Hello),
             "sshfs" => Ok(Driver::Sshfs),
             "archivemount" => Ok(Driver::Archivemount),
+            "nfs" => Ok(Driver::Nfs),
             _ => Err("Unknown driver"),
         }
     }
@@ -1053,6 +1055,7 @@ impl fmt::Display for Driver {
             Driver::Hello => "hello",
             Driver::Sshfs => "sshfs",
             Driver::Archivemount => "archivemount",
+            Driver::Nfs => "nfs",
         };
         write!(f, "{s}")
     }
@@ -1331,6 +1334,7 @@ fn main() {
         Driver::Hello => run_libfuse_fs(libfuse::create_hello),
         Driver::Sshfs => run_libfuse_fs(libfuse::create_sshfs),
         Driver::Archivemount => run_libfuse_fs(libfuse::create_archivemount),
+        Driver::Nfs => run_libfuse_fs(libfuse::create_nfs),
     }
 }
 

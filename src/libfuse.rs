@@ -1587,6 +1587,8 @@ extern "C" {
     fn init_sshfs(argc: c_int, argv: *mut *mut c_char) -> *mut c_void;
     fn init_archivemount(argc: c_int, argv: *mut *mut c_char) -> *mut c_void;
     fn deinit_archivemount();
+    fn init_nfs(argc: c_int, argv: *mut *mut c_char) -> *mut c_void;
+    fn deinit_nfs();
 }
 
 // Convert `args` to `char **argv`, run the given function with that, and return the result
@@ -1639,6 +1641,20 @@ pub fn create_archivemount(args: Vec<String>) -> std::result::Result<FuseLowleve
         unsafe { &fuse_path_ops },
         userdata,
         Some(Box::new(|| unsafe { deinit_archivemount() })),
+    );
+
+    Ok(fs)
+}
+
+pub fn create_nfs(args: Vec<String>) -> std::result::Result<FuseLowlevelFs, String> {
+    let userdata = run_with_argv(args, |argc, argv| unsafe { init_nfs(argc, argv) })?;
+    if userdata.is_null() {
+        return Err("Error staring nfs".into());
+    }
+    let fs = FuseLowlevelFs::new(
+        unsafe { &fuse_path_ops },
+        userdata,
+        Some(Box::new(|| unsafe { deinit_nfs() })),
     );
 
     Ok(fs)
