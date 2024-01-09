@@ -1288,6 +1288,7 @@ fn main() {
         posix_acl: opt.posix_acl,
         clean_noatime: !opt.preserve_noatime && !has_noatime_capability(),
         on_restore_error: opt.on_restore_error,
+        silly_rename: true,
         ..Default::default()
     };
 

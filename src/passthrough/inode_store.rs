@@ -7,6 +7,7 @@ use crate::passthrough::forget_one;
 use crate::passthrough::stat::MountId;
 use crate::passthrough::util::{ebadf, is_safe_inode, reopen_fd_through_proc};
 use std::collections::{btree_map, BTreeMap};
+use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -51,6 +52,15 @@ pub struct InodeData {
     // when we are actually going to serialize our internal state to send it to the migration
     // destination
     pub(super) migration_info: Mutex<Option<InodeMigrationInfo>>,
+
+    pub(super) silly_link: Mutex<Option<Arc<SillyLink>>>,
+}
+
+const EMPTY_CSTR: &[u8] = b"\0";
+
+pub struct SillyLink {
+    parent: StrongInodeReference,
+    fname: String,
 }
 
 /**
@@ -393,6 +403,37 @@ impl StrongInodeReference {
         // the value, and `leak()` consumes `self`, so outside of `leak()` and `drop()`, this must
         // always be `Some(_)`.
         self.inode_data.as_ref().unwrap()
+    }
+
+    pub fn get_silly_link<F: AsRawFd>(&self, file: &F, dir: StrongInodeReference) -> io::Result<Arc<SillyLink>> {
+        let mut silly_link_mtx = self.get().silly_link.lock().unwrap();
+        if let Some(silly_link) = silly_link_mtx.as_ref().cloned() {
+            return Ok(silly_link);
+        }
+
+        let dir_fd = dir.get().get_file()?;
+
+        // Safe because this is a constant value and a valid C string.
+        let empty = unsafe { CStr::from_bytes_with_nul_unchecked(EMPTY_CSTR) };
+
+        let link_name = format!(".silly.inode{}\0", self.inode_data.get().id);
+        let link_name_cstr = CStr::from_bytes_with_nul(link_name.as_bytes())?;
+
+        // FIXME: AT_EMPTY_PATH requires DAC_READ_SEARCH -- remember inode's parent directory
+        // instead and link that
+        let ret = unsafe { libc::linkat(file.as_raw_fd(), empty.as_ptr(), dir_fd.as_raw_fd(), link_name_cstr.as_ptr(), libc::AT_EMPTY_PATH) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // FIXME: Impl drop (problem is, should be dropped on ref 1...)
+        let sl = Arc::new(SillyLink {
+            parent: dir,
+            fname: link_name,
+        });
+        *silly_link_mtx = Some(Arc::clone(&sl));
+
+        Some(sl)
     }
 }
 

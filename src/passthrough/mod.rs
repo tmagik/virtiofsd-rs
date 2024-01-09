@@ -308,6 +308,8 @@ pub struct Config {
     ///
     /// The default is `Abort`.
     pub on_restore_error: OnRestoreError,
+
+    pub silly_rename: bool,
 }
 
 impl Default for Config {
@@ -333,6 +335,7 @@ impl Default for Config {
             security_label: false,
             clean_noatime: true,
             on_restore_error: OnRestoreError::Abort,
+            silly_rename: false,
         }
     }
 }
@@ -817,13 +820,21 @@ impl PassthroughFs {
             flags &= !(libc::O_NOATIME as u32)
         }
 
+        let inode = self.inodes.get_strong(&inode)?;
+
         let file = {
             let _killpriv_guard = if self.cfg.killpriv_v2 && kill_priv {
                 drop_effective_cap("FSETID")?
             } else {
                 None
             };
-            self.open_inode(inode, flags as i32)?
+            self.open_inode(inode.id, flags as i32)?
+        };
+
+        let silly_link = if self.cfg.silly_rename && self.inode_store.read().unwrap().get(&inode).unwrap().mode & libc::S_IFMT != libc::S_IFDIR {
+            Some(inode.get_silly_link(&file, &self.root_fd)?)
+        } else {
+            None
         };
 
         if flags & (libc::O_TRUNC as u32) != 0 {
