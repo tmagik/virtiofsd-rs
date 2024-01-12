@@ -1,7 +1,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE-BSD-3-Clause file.
 
-use std::ffi::CString;
+use crate::util::other_io_error;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -56,4 +57,57 @@ pub fn ebadf() -> io::Error {
 
 pub fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
+}
+
+/// Looks up an FD's path through /proc/self/fd
+pub fn get_path_by_fd(fd: &impl AsRawFd, proc_self_fd: &impl AsRawFd) -> io::Result<CString> {
+    let fname = format!("{}\0", fd.as_raw_fd());
+    let fname_cstr = CStr::from_bytes_with_nul(fname.as_bytes()).unwrap();
+
+    let max_len = libc::PATH_MAX as usize; // does not include final NUL byte
+    let mut link_target = vec![0u8; max_len + 1]; // make space for NUL byte
+
+    let ret = unsafe {
+        libc::readlinkat(
+            proc_self_fd.as_raw_fd(),
+            fname_cstr.as_ptr(),
+            link_target.as_mut_ptr() as *mut libc::c_char,
+            max_len,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    } else if ret as usize == max_len {
+        return Err(other_io_error("Path too long".to_string()));
+    }
+
+    link_target.truncate(ret as usize + 1);
+    let link_target_cstring = CString::from_vec_with_nul(link_target).map_err(other_io_error)?;
+    let link_target_str = link_target_cstring.to_string_lossy();
+
+    let pre_slash = link_target_str.split('/').next().unwrap();
+    if pre_slash.contains(':') {
+        return Err(other_io_error("Not a file".to_string()));
+    }
+
+    if link_target_str.ends_with(" (deleted)") {
+        return Err(other_io_error("Inode deleted".to_string()));
+    }
+
+    Ok(link_target_cstring)
+}
+
+/// Debugging helper function: Turn the given file descriptor into a string representation we can
+/// show the user.  If `proc_self_fd` is given, try to obtain the actual path through the symlink
+/// in /proc/self/fd; otherwise (or on error), just print the integer representation (as
+/// "{fd:%i}").
+pub fn printable_fd(fd: &impl AsRawFd, proc_self_fd: Option<&impl AsRawFd>) -> String {
+    if let Some(Ok(path)) = proc_self_fd.map(|psf| get_path_by_fd(fd, psf)) {
+        match path.into_string() {
+            Ok(s) => s,
+            Err(err) => err.into_cstring().to_string_lossy().into_owned(),
+        }
+    } else {
+        format!("{{fd:{}}}", fd.as_raw_fd())
+    }
 }
