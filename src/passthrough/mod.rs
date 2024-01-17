@@ -58,6 +58,10 @@ enum HandleDataFile {
 }
 
 struct HandleData {
+    // Inode this handle refers to.
+    // Constraint: Every handle on a regular file inode corresponds to one count on the
+    // `InodeData.hardlink_refcount` field, i.e. must be opened through
+    // `open_file_through_hardlink()`, and when closed, must invoke `unref_hardlink()`.
     inode: Inode,
     file: HandleDataFile,
 
@@ -365,6 +369,8 @@ pub struct Config {
     /// The default is `FindPaths`.
     pub migration_mode: MigrationMode,
 
+    pub migration_hard_link_dir: Option<String>,
+
     /// Is `take()`n when `PassthroughFs` is created, i.e. `None` during runtime.
     pub uid_map: Option<Vec<soft_idmap::cmdline::IdMap>>,
     pub gid_map: Option<Vec<soft_idmap::cmdline::IdMap>>,
@@ -397,6 +403,7 @@ impl Default for Config {
             migration_verify_handles: false,
             migration_confirm_paths: false,
             migration_mode: MigrationMode::FindPaths,
+            migration_hard_link_dir: None,
             uid_map: None,
             gid_map: None,
         }
@@ -495,6 +502,20 @@ impl PassthroughFs {
             Some(MountFds::new(mountinfo_fd, cfg.mountinfo_prefix.clone()))
         };
 
+        let migration_hard_link_dir = if let Some(dir_name) = cfg.migration_hard_link_dir.as_ref() {
+            let dir = openat(
+                &libc::AT_FDCWD,
+                dir_name,
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .err_context(|| {
+                format!("Failed to open the migration hard link directory {dir_name}")
+            })?;
+            Some(dir)
+        } else {
+            None
+        };
+
         let uid_map = if let Some(map) = cfg.uid_map.take() {
             map.try_into().err_context(|| "UID map")?
         } else {
@@ -508,7 +529,7 @@ impl PassthroughFs {
         };
 
         let mut fs = PassthroughFs {
-            inodes: Default::default(),
+            inodes: InodeStore::new(migration_hard_link_dir),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(0),
@@ -575,7 +596,7 @@ impl PassthroughFs {
             .ok_or_else(ebadf)
     }
 
-    fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<File> {
+    fn open_inode(&self, inode: Inode, mut flags: i32, create_hardlink: bool) -> io::Result<File> {
         let data = self.inodes.get(inode).ok_or_else(ebadf)?;
 
         // When writeback caching is enabled, the kernel may send read requests even if the
@@ -601,8 +622,21 @@ impl PassthroughFs {
             flags &= !libc::O_DIRECT;
         }
 
-        data.open_file(flags | libc::O_CLOEXEC, &self.proc_self_fd)?
-            .into_file()
+        match (create_hardlink, self.inodes.migration_hard_link_dir()) {
+            // Only create hardlink when both `create_hardlink` is true and --migration-hard-links
+            // is set
+            (true, Some(hardlink_dir)) => data
+                .open_file_through_hardlink(
+                    flags | libc::O_CLOEXEC,
+                    &self.proc_self_fd,
+                    &hardlink_dir,
+                )?
+                .into_file(),
+
+            _ => data
+                .open_file(flags | libc::O_CLOEXEC, &self.proc_self_fd)?
+                .into_file(),
+        }
     }
 
     /// Generate a file handle for `fd` using `FileHandle::from_fd()`.  `st` is `fd`'s stat
@@ -865,6 +899,8 @@ impl PassthroughFs {
                 },
                 mode: st.st.st_mode,
                 migration_info: Mutex::new(mig_info),
+                hardlink_refcount: Mutex::new(0),
+                hardlink_inmigrated: AtomicBool::new(false),
             };
             self.inodes.get_or_insert(inode_data)?
         };
@@ -905,7 +941,17 @@ impl PassthroughFs {
             } else {
                 None
             };
-            self.open_inode(inode, flags as i32)?
+
+            // We require that `O_DIRECTORY` is used if and only if opening directories.
+            // `InodeData::open_file()` refuses to open anything but regular files and directories,
+            // and `O_DIRECTORY` will fail on non-directories.  Conversely, without `O_DIRECTORY`,
+            // `create_hardlink` will be true, so we will try to create a hard link, which will
+            // fail for directories.  Therefore, as long as `O_DIRECTORY` is present for
+            // directories and not present otherwise, this will work; and otherwise `open_inode()`
+            // will raise an error.  On success, we know that `create_hardlink` is/was true if and
+            // only if this inode is a regular file.
+            let create_hardlink = flags & (libc::O_DIRECTORY as u32) == 0;
+            self.open_inode(inode, flags as i32, create_hardlink)?
         };
 
         if flags & (libc::O_TRUNC as u32) != 0 {
@@ -914,6 +960,8 @@ impl PassthroughFs {
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
+            // Hard link constraint: If (and only if) the inode is a regular file, we have created
+            // a hard link via `open_file_through_hardlink()`
             inode,
             file: file.into(),
             migration_info: HandleMigrationInfo::new(flags as i32),
@@ -952,6 +1000,15 @@ impl PassthroughFs {
 
         if let btree_map::Entry::Occupied(e) = handles.entry(handle) {
             if e.get().inode == inode {
+                if let Some(hardlink_dir) = self.inodes.migration_hard_link_dir() {
+                    // Closing a handle on a regular file inode requires unref-ing the respective hard
+                    // link
+                    let inode_data = self.inodes.get(inode).unwrap();
+                    if inode_data.isreg() {
+                        inode_data.unref_hardlink(&hardlink_dir);
+                    }
+                }
+
                 // We don't need to close the file here because that will happen automatically when
                 // the last `Arc` is dropped.
                 e.remove();
@@ -1243,6 +1300,8 @@ impl PassthroughFs {
             },
             mode: st.st.st_mode,
             migration_info: Mutex::new(migration_info),
+            hardlink_refcount: Mutex::new(0),
+            hardlink_inmigrated: AtomicBool::new(false),
         };
         self.inodes.new_inode(inode)?;
         Ok(())
@@ -1340,6 +1399,11 @@ impl PassthroughFs {
             }
             migration_info.location
         };
+
+        if *inode_data.hardlink_refcount.lock().unwrap() > 0 {
+            // Hardlink present?  No need to bother with finding a path then.
+            return;
+        }
 
         match self.after_invalidating_path_refresh(inode_data) {
             Ok(()) => {
@@ -1452,6 +1516,17 @@ impl FileSystem for PassthroughFs {
     }
 
     fn destroy(&self) {
+        if let Some(hardlink_dir) = self.inodes.migration_hard_link_dir() {
+            // By invoking DESTROY, the guest closes all handles, so we must invoke `unref_hardlink`
+            // for every handle on a regular file inode.
+            for (_, handle_data) in self.handles.write().unwrap().iter() {
+                let inode_data = self.inodes.get(handle_data.inode).unwrap();
+                if inode_data.isreg() {
+                    inode_data.unref_hardlink(&hardlink_dir);
+                }
+            }
+        }
+
         self.handles.write().unwrap().clear();
         self.inodes.clear();
         self.writeback.store(false, Ordering::Relaxed);
@@ -1657,8 +1732,30 @@ impl FileSystem for PassthroughFs {
 
                 let entry = self.do_lookup(parent, name)?;
 
+                if let Some(hardlink_dir) = self.inodes.migration_hard_link_dir() {
+                    let inode_data = self.inodes.get(entry.inode).unwrap();
+                    // Check that the inode we looked up is actually the same one we opened
+                    // (TOCTTOU)
+                    inode_data.check_same_file(&file, None)?;
+
+                    if inode_data.isreg() {
+                        // Ignore the result, we already have `file`; just create the hard link
+                        let res = inode_data.open_file_through_hardlink(
+                            libc::O_PATH,
+                            &self.proc_self_fd,
+                            &hardlink_dir,
+                        );
+                        if let Err(e) = &res {
+                            error!("Failed to create hardlink for new file: {e}");
+                        }
+                        let _file = res?;
+                    }
+                }
+
                 let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
                 let data = HandleData {
+                    // Hard link constraint: We did invoke `open_file_through_hardlink()` if (and
+                    // only if) the inode is a regular file
                     inode: entry.inode,
                     file: file.into(),
                     migration_info: HandleMigrationInfo::new(flags as i32),
@@ -1707,7 +1804,7 @@ impl FileSystem for PassthroughFs {
             libc::O_RDONLY
         };
 
-        let file = self.open_inode(inode, open_flags)?;
+        let file = self.open_inode(inode, open_flags, false)?;
         (*vu_req).map(foffset, moffset, len, flags, file.as_raw_fd())
     }
 
@@ -2309,7 +2406,7 @@ impl FileSystem for PassthroughFs {
         let res = if is_safe_inode(data.mode) {
             // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
             // need to get a new fd.
-            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK, false)?;
 
             self.clear_file_capabilities(file.as_raw_fd(), false)?;
 
@@ -2378,7 +2475,7 @@ impl FileSystem for PassthroughFs {
         let res = if is_safe_inode(data.mode) {
             // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
             // need to get a new fd.
-            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK, false)?;
 
             // Safe because this will only modify the contents of `buf`.
             unsafe {
@@ -2431,7 +2528,7 @@ impl FileSystem for PassthroughFs {
         let res = if is_safe_inode(data.mode) {
             // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
             // need to get a new fd.
-            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK, false)?;
 
             // Safe because this will only modify the contents of `buf`.
             unsafe {
@@ -2483,7 +2580,7 @@ impl FileSystem for PassthroughFs {
         let res = if is_safe_inode(data.mode) {
             // The f{set,get,remove,list}xattr functions don't work on an fd opened with `O_PATH` so we
             // need to get a new fd.
-            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK, false)?;
 
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr()) }
@@ -2601,7 +2698,7 @@ impl FileSystem for PassthroughFs {
     fn syncfs(&self, _ctx: Context, inode: Inode) -> io::Result<()> {
         // TODO: Branch here depending on whether virtiofsd announces submounts or not.
 
-        let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NOFOLLOW)?;
+        let file = self.open_inode(inode, libc::O_RDONLY | libc::O_NOFOLLOW, false)?;
         let raw_fd = file.as_raw_fd();
         debug!("syncfs: inode={}, mount_fd={}", inode, raw_fd);
         let ret = unsafe { libc::syncfs(raw_fd) };

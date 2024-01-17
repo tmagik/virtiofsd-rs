@@ -1024,6 +1024,11 @@ struct Opt {
     /// This parameter is ignored on the destination side.
     #[arg(long = "migration-confirm-paths")]
     migration_confirm_paths: bool,
+
+    /// Sets the hard link directory to use.  This is opened after entering the sandbox, because
+    /// hard links cannot be maintained across mount namespaces.
+    #[arg(long = "migration-hard-links")]
+    migration_hard_links: Option<String>,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1444,6 +1449,7 @@ fn main() {
         migration_verify_handles: opt.migration_verify_handles,
         migration_confirm_paths: opt.migration_confirm_paths,
         migration_mode: opt.migration_mode,
+        migration_hard_link_dir: opt.migration_hard_links,
         uid_map: Some(opt.translate_uid),
         gid_map: Some(opt.translate_gid),
         ..Default::default()

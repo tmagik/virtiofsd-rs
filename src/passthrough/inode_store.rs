@@ -1,19 +1,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE-BSD-3-Clause file.
 
-use crate::fuse;
 use crate::passthrough::device_state::preserialization::InodeMigrationInfo;
 use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
-use crate::passthrough::stat::MountId;
-use crate::passthrough::util::{ebadf, get_path_by_fd, is_safe_inode, reopen_fd_through_proc};
+use crate::passthrough::stat::{statx, MountId};
+use crate::passthrough::util::{
+    ebadf, get_path_by_fd, is_safe_inode, openat, reopen_fd_through_proc,
+};
 use crate::util::other_io_error;
+use crate::{fuse, oslib};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::ops::Deref;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub type Inode = u64;
@@ -61,6 +63,11 @@ pub struct InodeData {
     // while the store is locked, `InodeMigrationInfo` (e.g. as part of an `InodeData`) is dropped
     // only by using `drop_unlocked()` for a potentially contained strong reference.
     pub(super) migration_info: Mutex<Option<InodeMigrationInfo>>,
+
+    // Mutex instead of atomic so it can be locked and thus allows a critical section for creating
+    // the hard link
+    pub hardlink_refcount: Mutex<u64>,
+    pub hardlink_inmigrated: AtomicBool,
 }
 
 /**
@@ -75,14 +82,14 @@ pub enum InodeFile<'inode_lifetime> {
     Ref(&'inode_lifetime File),
 }
 
-#[derive(Default)]
 struct InodeStoreInner {
     data: BTreeMap<Inode, Arc<InodeData>>,
     by_ids: BTreeMap<InodeIds, Inode>,
     by_handle: BTreeMap<FileHandle, Inode>,
+
+    hard_link_dir: Option<Arc<File>>,
 }
 
-#[derive(Default)]
 pub struct InodeStore {
     inner: Arc<RwLock<InodeStoreInner>>,
 }
@@ -182,6 +189,160 @@ impl<'a> InodeData {
             )
         }
     }
+
+    pub fn isreg(&self) -> bool {
+        self.mode & libc::S_IFMT == libc::S_IFREG
+    }
+
+    pub fn isdir(&self) -> bool {
+        self.mode & libc::S_IFMT == libc::S_IFDIR
+    }
+
+    pub fn check_same_file(
+        &self,
+        file: &impl AsRawFd,
+        ref_handle: Option<&FileHandle>,
+    ) -> io::Result<()> {
+        if let Some(ref_handle) = ref_handle {
+            if let Ok(Some(handle)) = FileHandle::from_fd(file) {
+                if handle == *ref_handle {
+                    return Ok(());
+                } else {
+                    return Err(other_io_error(String::from(
+                        "Failed to create hard link for inode: {}: \
+                        Not the same inode (file handles differ)",
+                    )));
+                }
+            }
+        }
+
+        let st = statx(file, None)?;
+        if st.st.st_dev == self.ids.dev && st.st.st_ino == self.ids.ino {
+            Ok(())
+        } else {
+            Err(other_io_error(format!(
+                "Failed to create hard link for inode {}: \
+                Not the same inode (original dev/ino: {}/{}; link dev/ino: {}/{})",
+                self.inode, self.ids.dev, self.ids.ino, st.st.st_dev, st.st.st_ino,
+            )))
+        }
+    }
+
+    pub fn hardlink_name_for(inode: Inode) -> String {
+        format!(".virtiofsd.inode{inode}")
+    }
+
+    pub fn hardlink_name(&self) -> String {
+        Self::hardlink_name_for(self.inode)
+    }
+
+    pub fn open_file_through_hardlink(
+        &self,
+        flags: libc::c_int,
+        proc_self_fd: &File,
+        link_dir_fd: &impl AsRawFd,
+    ) -> io::Result<InodeFile<'static>> {
+        use crate::util::ResultErrorContext;
+
+        if !self.isreg() {
+            return Err(ebadf());
+        }
+
+        // FIXME: Problem is, after migration, this can just link to the deleted hard link
+        // Consider in-guest rename during migration:
+        // - Inode X is open before migration (as handle Y), and is kept open
+        // - Then, X is renamed
+        // - Because Y is open, migration will operate via hard links, and open the hard link for X
+        //   to provide Y on the destination
+        // - Y is then closed after migration, deleting the hard link
+        // - X is opened again (to get handle Z); now, the only path we have for it was the hard
+        //   link, which is now deleted...
+        // Conclusion is probably that we need to keep in-migrated hard links around until the
+        // inode is completely forgotten.
+        // FIXME: We really don’t want to get the path through /proc/self/fd, honestly, but we have
+        // little choice.  Directly linking /proc/self/fd/{inode} doesn’t work in sandboxed mode
+        // (EXDEV), and also not outside of sandboxed mode (for some reason links the wrong inode?!
+        // such that check_same_file() fails).
+        // Note also that we don’t have/get a path from the OPEN operation, it operates directly
+        // on the inode that we have; creating a hard link off of an FD alone is possible, but
+        // requires CAP_DAC_READ_SEARCH (and when you have that, you should just use file handles).
+        // So we need to get the current path from somewhere, and /proc/self/fd is the only real
+        // option we have.  (We could create hard links in LOOKUP instead, but doing that for every
+        // single inode ever looked up is awfully expensive.)
+        let path = self.get_path(proc_self_fd).err_context(|| format!("get_path for inode - {}", self.inode))?;
+        let target = self.hardlink_name();
+
+        {
+            let mut hardlink_refcount = self.hardlink_refcount.lock().unwrap();
+            let target_cstr = CString::new(target.clone())?;
+            if *hardlink_refcount == 0 {
+                let ret = unsafe {
+                    libc::linkat(
+                        -1,
+                        path.as_ptr(),
+                        link_dir_fd.as_raw_fd(),
+                        target_cstr.as_ptr(),
+                        0,
+                    )
+                };
+                if ret < 0 {
+                    let err = io::Error::last_os_error();
+                    // Ignore EEXIST, chances are this is the correct inode still (e.g. after
+                    // migration, when the source has created it).  We always check that the inode
+                    // matches (for TOCTTOU), so ignoring EEXIST is safe.
+                    if !matches!(err.raw_os_error(), Some(libc::EEXIST)) {
+                        return Err(err).err_context(|| "linkat");
+                    }
+                }
+            }
+            *hardlink_refcount += 1;
+        }
+
+        let file = openat(link_dir_fd, &target, flags)?;
+
+        match &self.file_or_handle {
+            FileOrHandle::File(_) => {
+                self.check_same_file(&file, None)?;
+                Ok(InodeFile::Owned(file))
+            }
+
+            FileOrHandle::Handle(h) => {
+                self.check_same_file(&file, Some(h.inner()))?;
+                Ok(InodeFile::Owned(file))
+            }
+
+            FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
+        }
+    }
+
+    pub fn unref_hardlink(&self, link_dir_fd: &impl AsRawFd) {
+        if !self.isreg() {
+            panic!("unref_hardlink() called on inode that is not a regular file");
+        }
+
+        let mut hardlink_refcount = self.hardlink_refcount.lock().unwrap();
+        *hardlink_refcount = hardlink_refcount
+            .checked_sub(1)
+            .expect("Hard link refcount decremented below zero");
+        // About `hardlink_inmigrated`: Look for FIXME above
+        if *hardlink_refcount == 0 && !self.hardlink_inmigrated.load(Ordering::Relaxed) {
+            self.unlink_hardlink(link_dir_fd);
+        }
+    }
+
+    fn unlink_hardlink(&self, link_dir_fd: &impl AsRawFd) {
+        // Must succeed: `target` contains no NUL byte
+        let target_cstr = CString::new(self.hardlink_name()).unwrap();
+
+        if let Err(err) = oslib::check_retval(unsafe {
+            libc::unlinkat(link_dir_fd.as_raw_fd(), target_cstr.as_ptr(), 0)
+        }) {
+            warn!(
+                "Unlinking hard link for inode {} failed: {}",
+                self.inode, err
+            );
+        }
+    }
 }
 
 impl InodeFile<'_> {
@@ -232,6 +393,13 @@ impl InodeStoreInner {
             self.by_ids.remove(&data.ids);
             if let Some(mig_info) = data.migration_info.lock().unwrap().take() {
                 mig_info.for_each_strong_reference(|strong_ref| strong_ref.drop_unlocked(self));
+            }
+
+            if let Some(link_dir_fd) = self.hard_link_dir.as_ref() {
+                if data.hardlink_inmigrated.load(Ordering::Relaxed) {
+                    assert!(*data.hardlink_refcount.lock().unwrap() == 0);
+                    data.unlink_hardlink(link_dir_fd);
+                }
             }
         }
     }
@@ -329,6 +497,18 @@ impl InodeStoreInner {
 }
 
 impl InodeStore {
+    pub fn new(hard_link_dir: Option<File>) -> Self {
+        InodeStore {
+            inner: Arc::new(RwLock::new(InodeStoreInner {
+                data: BTreeMap::new(),
+                by_ids: BTreeMap::new(),
+                by_handle: BTreeMap::new(),
+
+                hard_link_dir: hard_link_dir.map(Arc::new),
+            })),
+        }
+    }
+
     pub fn get(&self, inode: Inode) -> Option<Arc<InodeData>> {
         self.inner.read().unwrap().get(inode).cloned()
     }
@@ -490,6 +670,10 @@ impl InodeStore {
 
     pub fn is_empty(&self) -> bool {
         self.inner.read().unwrap().is_empty()
+    }
+
+    pub fn migration_hard_link_dir(&self) -> Option<Arc<File>> {
+        self.inner.read().unwrap().hard_link_dir.as_ref().cloned()
     }
 }
 

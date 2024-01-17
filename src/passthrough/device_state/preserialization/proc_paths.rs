@@ -183,6 +183,12 @@ impl<'a> Walker<'a> {
             // path; update those we find to be incorrect
             (Mode::ConfirmPaths, Some(migration_info))
             | (Mode::ImplicitPathCheck, Some(migration_info)) => {
+                if *inode_data.hardlink_refcount.lock().unwrap() > 0 {
+                    // If we have a hard link, we are going to ignore any other path information;
+                    // treat such inodes as always present
+                    return false;
+                }
+
                 if let Err(err) = migration_info.check_path_presence(inode_data) {
                     // Migration info is wrong, clear it unconditionally, regardless of whether we
                     // can find a better one

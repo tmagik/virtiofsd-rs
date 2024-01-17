@@ -94,6 +94,10 @@ pub(super) enum InodeLocation {
         /// `Path.filename`.
         filename: String,
     },
+
+    HardLink {
+        refcount: u64,
+    },
 }
 
 /// Serializable representation of an open file (a handle)

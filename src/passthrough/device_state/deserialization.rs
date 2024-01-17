@@ -16,11 +16,11 @@ use crate::passthrough::util::{openat, printable_fd};
 use crate::passthrough::{
     FileOrHandle, HandleData, HandleDataFile, MigrationOnError, PassthroughFs,
 };
-use crate::util::{other_io_error, ErrorContext};
+use crate::util::{other_io_error, ErrorContext, ResultErrorContext};
 use std::collections::BTreeMap;
 use std::convert::{TryFrom, TryInto};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 impl TryFrom<Vec<u8>> for serialized::PassthroughFs {
@@ -222,6 +222,21 @@ impl serialized::Inode {
                 fs.inodes.new_inode(inode_data)?;
                 Ok(true)
             }
+
+            serialized::InodeLocation::HardLink { refcount } => {
+                if self.id == fuse::ROOT_ID {
+                    return Err(other_io_error(
+                        "Refusing to use hard link given for root node".to_string(),
+                    ));
+                }
+
+                let inode_data = self
+                    .deserialize_hardlink(fs, *refcount)
+                    .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
+
+                fs.inodes.new_inode(inode_data)?;
+                Ok(true)
+            }
         }
     }
 
@@ -275,6 +290,8 @@ impl serialized::Inode {
             },
             mode: st.st.st_mode,
             migration_info: Mutex::new(None),
+            hardlink_refcount: Mutex::new(0),
+            hardlink_inmigrated: AtomicBool::new(false),
         })
     }
 
@@ -298,9 +315,55 @@ impl serialized::Inode {
                     ids: Default::default(),
                     mode: Default::default(),
                     migration_info: Default::default(),
+                    hardlink_refcount: Mutex::new(0),
+                    hardlink_inmigrated: AtomicBool::new(false),
                 })
             }
         }
+    }
+
+    fn deserialize_hardlink(
+        &self,
+        fs: &PassthroughFs,
+        link_refcount: u64,
+    ) -> io::Result<InodeData> {
+        let Some(hardlink_dir) = fs.inodes.migration_hard_link_dir() else {
+            return Err(other_io_error(
+                "--migration-hard-links not given, cannot receive migration hard links",
+            ));
+        };
+
+        let link_name = InodeData::hardlink_name_for(self.id);
+        let fd = openat(
+            &hardlink_dir,
+            &link_name,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .err_context(|| format!("Opening migration hard link {link_name}"))?;
+
+        let st = statx(&fd, None)?;
+        let handle = fs.get_file_handle_opt(&fd, &st)?;
+
+        let file_or_handle = if let Some(h) = handle.as_ref() {
+            FileOrHandle::Handle(fs.make_file_handle_openable(h)?)
+        } else {
+            FileOrHandle::File(fd)
+        };
+
+        Ok(InodeData {
+            inode: self.id,
+            file_or_handle,
+            refcount: AtomicU64::new(self.refcount),
+            ids: InodeIds {
+                ino: st.st.st_ino,
+                dev: st.st.st_dev,
+                mnt_id: st.mnt_id,
+            },
+            mode: st.st.st_mode,
+            migration_info: Mutex::new(None),
+            hardlink_refcount: Mutex::new(link_refcount),
+            hardlink_inmigrated: AtomicBool::new(true),
+        })
     }
 
     /// If the source sent us a reference file handle, check it against `inode_data`'s file handle
@@ -364,6 +427,8 @@ impl serialized::Handle {
         };
 
         let handle_data = HandleData {
+            // Hard link constraint: We did invoke `open_file_through_hardlink()` if (and only if)
+            // the inode is a regular file
             inode: self.inode,
             file,
             migration_info,

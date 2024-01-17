@@ -286,6 +286,8 @@ impl<'a> Constructor<'a> {
             ids,
             mode: stat.st.st_mode,
             migration_info: Mutex::new(Some(mig_info)),
+            hardlink_refcount: Mutex::new(0),
+            hardlink_inmigrated: AtomicBool::new(false),
         };
 
         Ok(Some(self.fs.inodes.get_or_insert(new_inode)?))

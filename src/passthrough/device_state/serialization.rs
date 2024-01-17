@@ -12,8 +12,8 @@ use crate::passthrough::device_state::preserialization::{
 use crate::passthrough::device_state::serialized;
 use crate::passthrough::inode_store::InodeData;
 use crate::passthrough::{Handle, HandleData, PassthroughFs};
-use crate::util::other_io_error;
-use std::convert::TryFrom;
+use crate::util::{other_io_error, ResultErrorContext};
+use std::convert::{TryFrom, TryInto};
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -93,34 +93,68 @@ impl InodeData {
         // them, so we should not know where to find them), but if we do, there must be a reason
         // for it, so we might as well forward it to our destination.
 
-        let migration_info_locked = self.migration_info.lock().unwrap();
-        let migration_info = migration_info_locked
-            .as_ref()
-            .ok_or_else(|| other_io_error("Failed to reconstruct inode location"))?;
+        let hardlink_refcount = *self.hardlink_refcount.lock().unwrap();
+        let (location, file_handle) = if hardlink_refcount > 0 {
+            let location = serialized::InodeLocation::HardLink {
+                refcount: hardlink_refcount,
+            };
 
-        // The root node (and only the root node) must have its special kind of placeholder info
-        assert_eq!(
-            (id == fuse::ROOT_ID),
-            matches!(
-                migration_info.location,
-                preserialization::InodeLocation::RootNode
-            )
-        );
+            let file_handle = if fs.cfg.migration_verify_handles {
+                // Most inodes should have a file handle in their migration info, even when the
+                // inode has a hard link.  For the rare cases they do not (e.g. because the inode
+                // was deleted before migration info could be collected), we can create one now.
+                let migration_info_locked = self.migration_info.lock().unwrap();
+                let handle = migration_info_locked
+                    .as_ref()
+                    .and_then(|mi| mi.file_handle.as_ref().cloned().map(Ok))
+                    .unwrap_or_else(|| {
+                        (&self.file_or_handle)
+                            .try_into()
+                            .err_context(|| "Failed to generate file handle")
+                    })?;
+                Some(handle)
+            } else {
+                None
+            };
 
-        // Serialize the information that tells the destination how to find this inode
-        let location = migration_info.as_serialized()?;
+            // FIXME: This prevents the source side from unref-ing the hard link.  Ownership over
+            // it should be given to the destination, which this effectively does; however, we must
+            // undo this if we actually don’t end up switching over.  How to do that?  No idea.
+            *self.hardlink_refcount.lock().unwrap() += 1;
 
-        let file_handle = if fs.cfg.migration_verify_handles {
-            // We could construct the file handle now, but we don't want to do I/O here.  It should
-            // have been prepared in the preserialization phase.  If it is not, that's an internal
-            // programming error.
-            let handle = migration_info
-                .file_handle
-                .as_ref()
-                .ok_or_else(|| other_io_error("No prepared file handle found"))?;
-            Some(handle.clone())
+            (location, file_handle)
         } else {
-            None
+            let migration_info_locked = self.migration_info.lock().unwrap();
+            let migration_info = migration_info_locked
+                .as_ref()
+                .ok_or_else(|| other_io_error("Failed to reconstruct inode location"))?;
+
+            // The root node (and only the root node) must have its special kind of placeholder info
+            assert_eq!(
+                (id == fuse::ROOT_ID),
+                matches!(
+                    migration_info.location,
+                    preserialization::InodeLocation::RootNode
+                )
+            );
+
+            // Serialize the information that tells the destination how to find this inode
+            let location = migration_info.as_serialized()?;
+
+            let file_handle = if fs.cfg.migration_verify_handles {
+                // We could construct the file handle now, but we don't want to do I/O here.  It should
+                // have been prepared in the preserialization phase.  If it is not, that's an internal
+                // programming error.
+                let handle = migration_info
+                    .file_handle
+                    .as_ref()
+                    .ok_or_else(|| other_io_error("No prepared file handle found"))?;
+                Some(handle.clone())
+            } else {
+                None
+            };
+
+            (location, file_handle)
         };
 
         Ok(serialized::Inode {
