@@ -83,6 +83,7 @@ impl<'a> InodeData {
                 let file = h.open(libc::O_PATH)?;
                 Ok(InodeFile::Owned(file))
             }
+            FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
         }
     }
 
@@ -106,6 +107,7 @@ impl<'a> InodeData {
                 let new_file = h.open(flags)?;
                 Ok(InodeFile::Owned(new_file))
             }
+            FileOrHandle::Invalid(err) => Err(io::Error::new(err.kind(), Arc::clone(err))),
         }
     }
 }
@@ -302,6 +304,7 @@ impl InodeStore {
         let handle = match &inode_data.file_or_handle {
             FileOrHandle::File(_) => None,
             FileOrHandle::Handle(handle) => Some(handle.inner()),
+            FileOrHandle::Invalid(_) => None,
         };
         if let Ok(inode) = self.do_claim_inode(&inner, handle, &inode_data.ids) {
             return Ok(inode);
