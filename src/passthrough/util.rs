@@ -57,3 +57,9 @@ pub fn ebadf() -> io::Error {
 pub fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
+
+/// Same as `io::Error::other()`, but right now, that is gated behind an unstable feature, so this
+/// works as an alternative
+pub fn other_io_err<E: Into<Box<dyn std::error::Error + Send + Sync>>>(err: E) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, err)
+}
