@@ -317,6 +317,13 @@ pub struct Config {
     ///
     /// The default is `false`.
     pub migration_verify_handles: bool,
+
+    /// Whether to confirm (for path-based migration) at serialization (during switch-over) whether
+    /// the paths still match the inodes they are supposed to represent, and if they do not, try to
+    /// correct the path via the respective symlink in /proc/self/fd.
+    ///
+    /// The default is `false`.
+    pub migration_confirm_paths: bool,
 }
 
 impl Default for Config {
@@ -343,6 +350,7 @@ impl Default for Config {
             clean_noatime: true,
             on_restore_error: OnRestoreError::Abort,
             migration_verify_handles: false,
+            migration_confirm_paths: false,
         }
     }
 }

@@ -910,6 +910,18 @@ struct Opt {
     /// also include a generation ID to protect against inode ID reuse.
     #[arg(long = "migration-verify-handles")]
     migration_verify_handles: bool,
+
+    /// When representing migrated inodes using their paths relative to the shared directory,
+    /// double-check during switch-over to the destination that those paths still match the inodes
+    /// they are supposed to represent, and on mismatch, try to correct them by consulting the
+    /// respective symlink in /proc/self/fd.  This option can make migration more resilient when
+    /// other processes besides virtiofsd have write access to the shared directory, but it
+    /// requires I/O during the switch-over stage of migration, when both source and destination
+    /// are paused and block on virtiofsd.
+    ///
+    /// This parameter is ignored on the destination side.
+    #[arg(long = "migration-confirm-paths")]
+    migration_confirm_paths: bool,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1303,6 +1315,7 @@ fn main() {
         clean_noatime: !opt.preserve_noatime && !has_noatime_capability(),
         on_restore_error: opt.on_restore_error,
         migration_verify_handles: opt.migration_verify_handles,
+        migration_confirm_paths: opt.migration_confirm_paths,
         ..Default::default()
     };
 

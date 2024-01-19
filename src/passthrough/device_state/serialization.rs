@@ -6,12 +6,17 @@
 /// information that we have collected during preserialization and turn it into actually
 /// serializable structs ('serialized' module), which are then turned into a plain vector of bytes.
 use crate::fuse;
-use crate::passthrough::device_state::preserialization::{self, HandleMigrationInfo};
+use crate::passthrough::device_state::preserialization::{
+    self, HandleMigrationInfo, InodeMigrationInfo,
+};
 use crate::passthrough::device_state::serialized;
+use crate::passthrough::file_handle::{FileHandle, SerializableFileHandle};
 use crate::passthrough::inode_store::InodeData;
-use crate::passthrough::{self, Handle, HandleData, PassthroughFs};
+use crate::passthrough::stat::statx;
+use crate::passthrough::{Handle, HandleData, PassthroughFs};
 use crate::util::other_io_error;
 use std::convert::TryFrom;
+use std::ffi::CString;
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -32,9 +37,27 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
     fn try_from(fs: &PassthroughFs) -> io::Result<Self> {
         let handles_map = fs.handles.read().unwrap();
 
-        let inodes = fs
-            .inodes
-            .try_map(|inode| inode.as_ref().as_serialized(&fs.cfg))?;
+        let inodes = match fs.inodes.get(fuse::ROOT_ID) {
+            Some(shared_dir) => {
+                let shared_dir_path = shared_dir.get_path(&fs.proc_self_fd);
+                fs.inodes.try_map(|inode| {
+                    inode
+                        .as_ref()
+                        .as_serialized(fs, &shared_dir, &shared_dir_path)
+                })?
+            }
+
+            // When unmounted, we will not have a root node, that's OK.  But there should not be
+            // any other nodes either then.
+            None => {
+                if !fs.inodes.is_empty() {
+                    return Err(other_io_error(
+                        "Root node (shared directory) not in inode store".to_string(),
+                    ));
+                };
+                Vec::new()
+            }
+        };
 
         let handles = handles_map
             .iter()
@@ -66,7 +89,12 @@ impl From<&PassthroughFs> for serialized::NegotiatedOpts {
 
 impl InodeData {
     /// Serialize an inode, which requires that its `migration_info` is set
-    fn as_serialized(&self, fs_cfg: &passthrough::Config) -> io::Result<serialized::Inode> {
+    fn as_serialized(
+        &self,
+        fs: &PassthroughFs,
+        shared_dir: &InodeData,
+        shared_dir_path: &io::Result<CString>,
+    ) -> io::Result<serialized::Inode> {
         let id = self.inode;
         let refcount = self.refcount.load(Ordering::Relaxed);
 
@@ -90,8 +118,7 @@ impl InodeData {
 
         // Serialize the information that tells the destination how to find this inode
         let location = migration_info
-            .location
-            .as_serialized()
+            .as_serialized(self, fs, shared_dir, shared_dir_path)
             .map_err(|err: io::Error| {
                 io::Error::new(
                     err.kind(),
@@ -102,7 +129,7 @@ impl InodeData {
                 )
             })?;
 
-        let file_handle = if fs_cfg.migration_verify_handles {
+        let file_handle = if fs.cfg.migration_verify_handles {
             // We could construct the file handle now, but we don't want to do I/O here.  It should
             // have been prepared in the preserialization phase.  If it is not, that's an internal
             // programming error.
@@ -128,14 +155,53 @@ impl InodeData {
     }
 }
 
-impl preserialization::InodeLocation {
+impl InodeMigrationInfo {
     /// Helper for serializing inodes: Turn their prepared `migration_info` into a
     /// `serialized::InodeLocation`
-    fn as_serialized(&self) -> io::Result<serialized::InodeLocation> {
-        Ok(match self {
+    fn as_serialized(
+        &self,
+        inode_data: &InodeData,
+        fs: &PassthroughFs,
+        shared_dir: &InodeData,
+        shared_dir_path: &io::Result<CString>,
+    ) -> io::Result<serialized::InodeLocation> {
+        Ok(match &self.location {
             preserialization::InodeLocation::RootNode => serialized::InodeLocation::RootNode,
 
             preserialization::InodeLocation::Path { parent, filename } => {
+                if fs.cfg.migration_confirm_paths {
+                    if let Err(err) = self.check_presence(inode_data, parent.get(), filename) {
+                        warn!(
+                            "Lost inode {}: {}; looking it up through /proc/self/fd",
+                            inode_data.inode, err
+                        );
+                        // Inode is gone (or replaced), look for it in /proc/self/fd
+                        let serialized = match self.path_from_proc_self_fd(
+                            inode_data,
+                            fs,
+                            shared_dir,
+                            shared_dir_path,
+                        ) {
+                            Ok(path_in_shared_dir) => {
+                                info!("Found inode {}: {}", inode_data.inode, path_in_shared_dir);
+                                serialized::InodeLocation::FullPath {
+                                    filename: path_in_shared_dir,
+                                }
+                            }
+
+                            Err(err) => {
+                                warn!(
+                                    "Failed to find inode {} through /proc/self/fd: {}; marking as invalid",
+                                    inode_data.inode,
+                                    err,
+                                );
+                                serialized::InodeLocation::Invalid
+                            }
+                        };
+                        return Ok(serialized);
+                    }
+                }
+
                 // Safe: We serialize everything before we will drop the serialized state (the
                 // inode store), so the strong refcount in there will outlive this weak reference
                 // (which means that the ID we get will remain valid until everything is
@@ -146,6 +212,90 @@ impl preserialization::InodeLocation {
                 serialized::InodeLocation::Path { parent, filename }
             }
         })
+    }
+
+    /// Check whether the given `inode_data` from our inode store can be found at the given location
+    /// (i.e. `filename` under parent directory `parent`)
+    fn check_presence(
+        &self,
+        inode_data: &InodeData,
+        parent: &InodeData,
+        filename: &str,
+    ) -> io::Result<()> {
+        let filename = CString::new(filename)?;
+        let parent_fd = parent.get_file()?;
+
+        if let Some(fh) = self.file_handle.as_ref() {
+            // Ignore errors, fall through to checking st_ino then
+            if let Ok(actual_fh) = FileHandle::from_name_at_fail_hard(&parent_fd, &filename) {
+                let actual_fh = SerializableFileHandle::from(actual_fh);
+                return fh.require_equal(&actual_fh).map_err(other_io_error);
+            }
+        }
+
+        let st = statx(&parent_fd, Some(&filename))?;
+        // Check st_dev and st_ino; no need to check mount ID, if st_dev+st_ino are the same, it will
+        // be the same inode regardless of mount ID
+        if st.st.st_dev != inode_data.ids.dev {
+            return Err(other_io_error(format!(
+                "Device ID differs: Expected {}, found {}",
+                inode_data.ids.dev, st.st.st_dev
+            )));
+        }
+        if st.st.st_ino != inode_data.ids.ino {
+            return Err(other_io_error(format!(
+                "Inode ID differs: Expected {}, found {}",
+                inode_data.ids.ino, st.st.st_ino
+            )));
+        }
+        Ok(())
+    }
+
+    /// Retrieve the inode's path relative to the shared directory from /proc/self/fd
+    fn path_from_proc_self_fd(
+        &self,
+        inode_data: &InodeData,
+        fs: &PassthroughFs,
+        shared_dir: &InodeData,
+        shared_dir_path: &io::Result<CString>,
+    ) -> io::Result<String> {
+        let path = inode_data.get_path(&fs.proc_self_fd)?;
+
+        // Kernel will report nodes beyond our root as having path / -- but only the root node (the
+        // shared directory) can actually have that path, so we can cut the rest short and spare
+        // the user the more cryptic error generated by `check_presence()`
+        if path.as_bytes() == b"/" && inode_data.inode != fuse::ROOT_ID {
+            return Err(other_io_error(
+                "Got empty path for non-root node, so it is outside the shared directory"
+                    .to_string(),
+            ));
+        }
+
+        let shared_dir_path = shared_dir_path.as_ref().map_err(|err| {
+            io::Error::new(err.kind(), format!("Shared directory path unknown: {err}"))
+        })?;
+
+        let relative_path = path
+            .as_bytes()
+            .strip_prefix(shared_dir_path.as_bytes())
+            .ok_or_else(|| {
+                other_io_error(format!(
+                    "Path {path:?} seems outside the shared directory ({shared_dir_path:?})"
+                ))
+            })?;
+
+        // Remove leading / if left
+        let relative_path = relative_path.strip_prefix(b"/").unwrap_or(relative_path);
+
+        let relative_path_string = String::from_utf8(relative_path.to_vec())
+            .map_err(|err| other_io_error(format!("Path {path:?} is not a UTF-8 string: {err}")))?;
+
+        self.check_presence(inode_data, shared_dir, &relative_path_string)
+            .map_err(|err| {
+                io::Error::new(err.kind(), format!("Inode not found at {path:?}: {err}"))
+            })?;
+
+        Ok(relative_path_string)
     }
 }
 
