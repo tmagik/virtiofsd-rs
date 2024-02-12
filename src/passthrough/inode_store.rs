@@ -4,6 +4,7 @@
 use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
 use crate::passthrough::stat::MountId;
 use crate::passthrough::util::{ebadf, is_safe_inode, reopen_fd_through_proc};
+use crate::privileged_thread::privileged_thread;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
@@ -58,7 +59,11 @@ impl<'a> InodeData {
         match &self.file_or_handle {
             FileOrHandle::File(f) => Ok(InodeFile::Ref(f)),
             FileOrHandle::Handle(h) => {
-                let file = h.open(libc::O_PATH)?;
+                let file = if let Some(pt) = privileged_thread() {
+                    pt.open_file_handle(h, libc::O_PATH)?
+                } else {
+                    h.open(libc::O_PATH)?
+                };
                 Ok(InodeFile::Owned(file))
             }
         }
@@ -81,7 +86,11 @@ impl<'a> InodeData {
                 Ok(InodeFile::Owned(new_file))
             }
             FileOrHandle::Handle(h) => {
-                let new_file = h.open(flags)?;
+                let new_file = if let Some(pt) = privileged_thread() {
+                    pt.open_file_handle(h, flags)?
+                } else {
+                    h.open(flags)?
+                };
                 Ok(InodeFile::Owned(new_file))
             }
         }

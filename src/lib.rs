@@ -15,6 +15,7 @@ pub mod limits;
 pub mod macros;
 pub mod oslib;
 pub mod passthrough;
+pub mod privileged_thread;
 pub mod read_dir;
 pub mod sandbox;
 pub mod seccomp;

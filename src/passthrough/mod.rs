@@ -18,6 +18,7 @@ use crate::filesystem::{
 use crate::passthrough::credentials::{drop_effective_cap, UnixCredentials};
 use crate::passthrough::inode_store::{Inode, InodeData, InodeFile, InodeIds, InodeStore};
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
+use crate::privileged_thread::privileged_thread;
 use crate::read_dir::ReadDir;
 use crate::{fuse, oslib};
 use file_handle::{FileHandle, FileOrHandle, OpenableFileHandle};
@@ -596,7 +597,15 @@ impl PassthroughFs {
         let st = statx(&root_dir, None)?;
         if let Some(h) = self.get_file_handle_opt(&root_dir, &st)? {
             // Got an openable file handle, try opening it
-            match self.make_file_handle_openable(&h)?.open(libc::O_PATH) {
+            let ofh = self.make_file_handle_openable(&h)?;
+            let result = if let Some(pt) = privileged_thread() {
+                eprintln!("trying to open file handle");
+                pt.open_file_handle(&ofh, libc::O_PATH)
+            } else {
+                ofh.open(libc::O_PATH)
+            };
+            eprintln!("opened file handle");
+            match result {
                 Ok(_) => (),
                 Err(e) => match self.cfg.inode_file_handles {
                     InodeFileHandlesMode::Never => unreachable!(),

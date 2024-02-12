@@ -32,6 +32,7 @@ use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
 use virtiofsd::filesystem::FileSystem;
 use virtiofsd::passthrough::{self, CachePolicy, InodeFileHandlesMode, PassthroughFs};
+use virtiofsd::privileged_thread::PrivilegedThread;
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::server::Server;
@@ -742,6 +743,10 @@ struct Opt {
     /// without having ownership/capability to use O_NOATIME).
     #[arg(long = "preserve-noatime")]
     preserve_noatime: bool,
+
+    /// Separate privileges into another thread.  Parameter is new UID.
+    #[arg(long = "separate-privileges")]
+    separate_privileges: Option<u16>,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1147,6 +1152,30 @@ fn main() {
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
         drop_capabilities(fs_cfg.inode_file_handles, opt.modcaps);
+    }
+
+    if let Some(new_uid) = opt.separate_privileges {
+        if uid != 0 {
+            error!("--separate-privileges requires UID 0");
+            process::exit(1);
+        }
+        PrivilegedThread::create_global();
+        // Safe: Will either succeed and switch to the user-requested UID, or fail
+        let ret = unsafe { libc::setuid(new_uid as libc::uid_t) };
+        if ret < 0 {
+            error!(
+                "Failed to drop to UID {}: {}",
+                new_uid,
+                io::Error::last_os_error()
+            );
+            process::exit(1);
+        }
+        eprintln!(
+            "thread: {:?}; uid: {}; euid: {}",
+            std::thread::current(),
+            unsafe { libc::getuid() },
+            unsafe { libc::geteuid() },
+        );
     }
 
     let fs = match PassthroughFs::new(fs_cfg) {
