@@ -32,7 +32,7 @@ use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
 use virtiofsd::filesystem::FileSystem;
 use virtiofsd::passthrough::{self, CachePolicy, InodeFileHandlesMode, PassthroughFs};
-use virtiofsd::privileged_thread::PrivilegedThread;
+use virtiofsd::privileged_thread;
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::server::Server;
@@ -744,9 +744,12 @@ struct Opt {
     #[arg(long = "preserve-noatime")]
     preserve_noatime: bool,
 
-    /// Separate privileges into another thread.  Parameter is new UID.
-    #[arg(long = "separate-privileges")]
-    separate_privileges: Option<u16>,
+    /// When running as root, switch to the given UID for all virtio-fs operations to limit guest
+    /// privileges.  However, a separate thread remains as root and responds to a very limited set
+    /// of internal requests, allowing virtiofsd to internally use file handles to reference
+    /// inodes (see the "--inode-file-handles" switch).
+    #[arg(long = "split-backend-uid")]
+    split_backend_uid: Option<u16>,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1154,28 +1157,15 @@ fn main() {
         drop_capabilities(fs_cfg.inode_file_handles, opt.modcaps);
     }
 
-    if let Some(new_uid) = opt.separate_privileges {
+    if let Some(new_uid) = opt.split_backend_uid {
         if uid != 0 {
-            error!("--separate-privileges requires UID 0");
+            error!("--split-backend-uid requires UID 0");
             process::exit(1);
         }
-        PrivilegedThread::create_global();
-        // Safe: Will either succeed and switch to the user-requested UID, or fail
-        let ret = unsafe { libc::setuid(new_uid as libc::uid_t) };
-        if ret < 0 {
-            error!(
-                "Failed to drop to UID {}: {}",
-                new_uid,
-                io::Error::last_os_error()
-            );
+        if let Err(err) = privileged_thread::create_global_and_switch_uid(new_uid) {
+            error!("--split-backend-uid: {}", err);
             process::exit(1);
         }
-        eprintln!(
-            "thread: {:?}; uid: {}; euid: {}",
-            std::thread::current(),
-            unsafe { libc::getuid() },
-            unsafe { libc::geteuid() },
-        );
     }
 
     let fs = match PassthroughFs::new(fs_cfg) {

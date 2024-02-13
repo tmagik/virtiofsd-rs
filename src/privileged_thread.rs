@@ -1,9 +1,19 @@
+// Copyright 2024 Red Hat, Inc. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+//
+// This module allows creating a thread with the current privileges (i.e. root), and then switching
+// the current thread to an arbitrary (less privileged) UID to reduce guest privileges.  The
+// privileged thread then allows a very limited set of operations (specifically opening file
+// handles) that can be used internally by virtiofsd, without granting the guest any such
+// privileges.
+
 use crate::passthrough::file_handle::OpenableFileHandle;
 use crate::passthrough::util::other_io_err;
 
 use std::fs::File;
 use std::sync::{mpsc, OnceLock};
-use std::{fmt, io};
+use std::{fmt, io, thread};
 
 static GLOBAL_PRIVILEGED_THREAD: OnceLock<PrivilegedThread> = OnceLock::new();
 
@@ -24,109 +34,40 @@ enum PrivilegedCommand {
     },
 }
 
+/// Create a global static `PrivilegedThread` (accessible via `privileged_thread()`) that runs with
+/// the current UID, then switch the current thread to `new_uid`.  This does not affect any other
+/// existing threads, so should be run before any other thread is created.
+pub fn create_global_and_switch_uid(new_uid: u16) -> io::Result<()> {
+    let (sender, receiver) = mpsc::channel();
+
+    thread::Builder::new()
+        .name("privileged".into())
+        .spawn(move || {
+            let thread_data = PrivilegedThreadData { channel: receiver };
+            thread_data.run();
+        })?;
+
+    let pt = PrivilegedThread { channel: sender };
+    GLOBAL_PRIVILEGED_THREAD.set(pt).expect("privileged_thread::create_global_and_switch_uid() called twice");
+
+    // Safe: Will either succeed and switch to the user-requested UID, or fail
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_setresuid,
+            new_uid as libc::uid_t,
+            new_uid as libc::uid_t,
+            new_uid as libc::uid_t,
+        )
+    };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(err.kind(), format!("Failed to drop to UID {}: {}", new_uid, err)));
+    }
+
+    Ok(())
+}
+
 impl PrivilegedThread {
-    /*
-    pub fn create_global() {
-        let (sender, receiver) = mpsc::channel();
-
-        eprintln!(
-            "thread: {:?}",
-            std::thread::current()
-        );
-
-        let (wake, wait) = mpsc::sync_channel(1);
-
-        let _handle = std::thread::spawn(move || {
-            let mut stack: *mut libc::c_void = std::ptr::null_mut();
-            let ret = unsafe { libc::posix_memalign(&mut stack as *mut *mut libc::c_void, 4096, 1048576) };
-            if ret < 0 {
-                panic!("Failed to align privileged thread stack: {}", io::Error::last_os_error());
-            }
-            let stack = (stack as usize + 1048576) as *mut libc::c_void;
-
-            if false {
-                let mut tid: libc::pid_t = 0;
-                let clone_params = libc::clone_args {
-                    flags: (libc::CLONE_CHILD_CLEARTID
-                            | libc::CLONE_FILES
-                            | libc::CLONE_PARENT_SETTID
-                            | libc::CLONE_SIGHAND
-                            | libc::CLONE_SYSVSEM
-                            | libc::CLONE_THREAD
-                            | libc::CLONE_VM) as u64,
-                            pidfd: 0,
-                            child_tid: &mut tid as *mut libc::pid_t as usize as u64,
-                            parent_tid: &mut tid as *mut libc::pid_t as usize as u64,
-                            exit_signal: 0,
-                            stack: stack as usize as u64,
-                            stack_size: 1048576,
-                            tls: 0,
-                            set_tid: 0,
-                            set_tid_size: 0,
-                            cgroup: 0,
-                };
-                let ret = unsafe { libc::syscall(libc::SYS_clone3, &clone_params, std::mem::size_of::<libc::clone_args>()) };
-                match ret {
-                    err if err < 0 => panic!("Failed to spawn privileged thread: {}", io::Error::last_os_error()),
-                    0 => {
-                        let thread_data = PrivilegedThreadData { channel: receiver };
-                        thread_data.run();
-                    }
-                    pid => {
-                        wake.send(0).unwrap();
-                        // FIXME: Do something with the result, I guess
-                        unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-                    }
-                }
-            } else {
-                let thread_data = Box::new(PrivilegedThreadData { channel: receiver });
-                let ret = unsafe { libc::clone(privileged_thread_entry, stack, libc::CLONE_FILES | libc::CLONE_SIGHAND | libc::CLONE_SYSVSEM | libc::CLONE_THREAD | libc::CLONE_VM, Box::into_raw(thread_data) as *mut libc::c_void) };
-                if ret < 0 {
-                    panic!("Failed to spawn privileged thread: {}", io::Error::last_os_error());
-                }
-                wake.send(0).unwrap();
-                // FIXME: Do something with the result, I guess
-                unsafe { libc::waitpid(ret as libc::pid_t, std::ptr::null_mut(), 0) };
-            }
-        });
-        wait.recv().unwrap();
-
-        let pt = PrivilegedThread { channel: sender };
-        if let Err(_) = GLOBAL_PRIVILEGED_THREAD.set(pt) {
-            panic!("PrivilegedThread::create_global() called twice");
-        }
-    }
-    */
-
-    pub fn create_global() {
-        let (sender, receiver) = mpsc::channel();
-
-        eprintln!(
-            "thread: {:?}; uid: {}; euid: {}",
-            std::thread::current(),
-            unsafe { libc::getuid() },
-            unsafe { libc::geteuid() },
-        );
-
-        let mut stack: *mut libc::c_void = std::ptr::null_mut();
-        let ret = unsafe { libc::posix_memalign(&mut stack as *mut *mut libc::c_void, 4096, 1048576) };
-        if ret < 0 {
-            panic!("Failed to align privileged thread stack: {}", io::Error::last_os_error());
-        }
-        let stack = (stack as usize + 1048576) as *mut libc::c_void;
-
-        let thread_data = Box::new(PrivilegedThreadData { channel: receiver });
-        let ret = unsafe { libc::clone(privileged_thread_entry, stack, libc::CLONE_FILES | libc::CLONE_SIGHAND | libc::CLONE_SYSVSEM | libc::CLONE_THREAD | libc::CLONE_VM, Box::into_raw(thread_data) as *mut libc::c_void) };
-        if ret < 0 {
-            panic!("Failed to spawn privileged thread: {}", io::Error::last_os_error());
-        }
-
-        let pt = PrivilegedThread { channel: sender };
-        if let Err(_) = GLOBAL_PRIVILEGED_THREAD.set(pt) {
-            panic!("PrivilegedThread::create_global() called twice");
-        }
-    }
-
     pub fn open_file_handle(
         &self,
         fh: &OpenableFileHandle,
@@ -161,41 +102,16 @@ impl fmt::Debug for PrivilegedThread {
     }
 }
 
-extern "C" fn privileged_thread_entry(opaque: *mut libc::c_void) -> libc::c_int {
-    // Caller guarantees this is the right type
-    let thread_data = unsafe { Box::from_raw(opaque as *mut PrivilegedThreadData) };
-    // `clone()` gives us an extremely bare-bones environment.  Both Rust's `std::thread` and
-    // pthreads underneath require a lot of set-up (like TLS), which we cannot reasonably
-    // replicate.  What we can do is just spawn a new thread here and forget that the original one
-    // even existed.  Because we did not specify `CLONE_FS` when creating this thread, the new
-    // thread transitively will not share an FS context with the original thread either.
-    std::thread::spawn(move || thread_data.run());
-    0
-}
-
 impl PrivilegedThreadData {
     fn run(self) {
-        eprintln!("[privileged thread]");
-        eprintln!(
-            "thread: {:?}; uid: {}, euid: {}",
-            std::thread::current(),
-            unsafe { libc::getuid() },
-            unsafe { libc::geteuid() },
-        );
         while let Ok(command) = self.channel.recv() {
-            eprintln!("got command");
             match command {
                 PrivilegedCommand::FileHandle {
                     fh,
                     flags,
                     fd_channel,
                 } => {
-                    if let Err(err) = fd_channel.send(fh.open(flags)) {
-                        panic!(
-                            "Failed to send file from privileged to main thread: {}",
-                            err
-                        );
-                    }
+                    fd_channel.send(fh.open(flags)).unwrap();
                 }
             }
         }

@@ -599,12 +599,10 @@ impl PassthroughFs {
             // Got an openable file handle, try opening it
             let ofh = self.make_file_handle_openable(&h)?;
             let result = if let Some(pt) = privileged_thread() {
-                eprintln!("trying to open file handle");
                 pt.open_file_handle(&ofh, libc::O_PATH)
             } else {
                 ofh.open(libc::O_PATH)
             };
-            eprintln!("opened file handle");
             match result {
                 Ok(_) => (),
                 Err(e) => match self.cfg.inode_file_handles {
