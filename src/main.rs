@@ -35,7 +35,9 @@ use virtio_bindings::bindings::virtio_ring::{
 use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
-use virtiofsd::passthrough::{self, CachePolicy, InodeFileHandlesMode, PassthroughFs};
+use virtiofsd::passthrough::{
+    self, CachePolicy, InodeFileHandlesMode, OnRestoreError, PassthroughFs,
+};
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::server::Server;
@@ -875,6 +877,20 @@ struct Opt {
     /// without having ownership/capability to use O_NOATIME).
     #[arg(long = "preserve-noatime")]
     preserve_noatime: bool,
+
+    /// During migration, when the destination side attempts to restore the internal state, it may
+    /// fail to find/open some files that are opened in or indexed by the guest.  This parameter
+    /// specifies the desired behavior when such failures occur:
+    ///
+    /// - abort: Whenever any failure occurs, return a hard error to the vhost-user front-end (e.g.
+    ///          QEMU), aborting migration.
+    ///
+    /// - guest-error: Let migration finish, but the guest will be unable to access any of the files
+    ///                that were failed to be found/opened, receiving only errors.
+    ///
+    /// This parameter is ignored on the source side.
+    #[arg(long = "on-restore-error", default_value = "abort")]
+    on_restore_error: OnRestoreError,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1266,6 +1282,7 @@ fn main() {
         security_label: opt.security_label,
         posix_acl: opt.posix_acl,
         clean_noatime: !opt.preserve_noatime && !has_noatime_capability(),
+        on_restore_error: opt.on_restore_error,
         ..Default::default()
     };
 

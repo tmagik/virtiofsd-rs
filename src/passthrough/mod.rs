@@ -138,6 +138,32 @@ pub enum InodeFileHandlesMode {
     Mandatory,
 }
 
+/// What to do when restoring our internal state fails (on the migration destination)
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum OnRestoreError {
+    /// Whenever any failure occurs, return a hard error to the vhost-user front-end (e.g.  QEMU),
+    /// aborting migration.
+    #[default]
+    Abort,
+
+    /// Let migration finish, but the guest will be unable to access any of the files that were
+    /// failed to be found/opened, receiving only errors.
+    GuestError,
+}
+
+impl FromStr for OnRestoreError {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "abort" => Ok(OnRestoreError::Abort),
+            "guest-error" => Ok(OnRestoreError::GuestError),
+
+            _ => Err("invalid on-restore-error value"),
+        }
+    }
+}
+
 /// Options that configure the behavior of the file system.
 #[derive(Debug)]
 pub struct Config {
@@ -273,6 +299,11 @@ pub struct Config {
     /// If `clean_noatime` is true automatically clean up O_NOATIME flag to prevent potential
     /// permission errors.
     pub clean_noatime: bool,
+
+    /// Defines what happens when restoring our internal state on the destination fails.
+    ///
+    /// The default is `Abort`.
+    pub on_restore_error: OnRestoreError,
 }
 
 impl Default for Config {
@@ -297,6 +328,7 @@ impl Default for Config {
             posix_acl: false,
             security_label: false,
             clean_noatime: true,
+            on_restore_error: OnRestoreError::Abort,
         }
     }
 }
