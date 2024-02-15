@@ -36,7 +36,7 @@ use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::descriptor_utils::{Error as VufDescriptorError, Reader, Writer};
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
 use virtiofsd::passthrough::{
-    self, CachePolicy, InodeFileHandlesMode, OnRestoreError, PassthroughFs,
+    self, CachePolicy, InodeFileHandlesMode, MigrationMode, OnRestoreError, PassthroughFs,
 };
 use virtiofsd::sandbox::{Sandbox, SandboxMode};
 use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
@@ -922,6 +922,16 @@ struct Opt {
     /// This parameter is ignored on the destination side.
     #[arg(long = "migration-confirm-paths")]
     migration_confirm_paths: bool,
+
+    /// Defines how to perform migration, i.e. how to represent the internal state to the
+    /// destination, and how to obtain that representation.
+    ///
+    /// - find-paths: Iterate through the shared directory to find paths for all inodes indexed and
+    ///   opened by the guest, and transfer these paths to the destination.
+    ///
+    /// This parameter is ignored on the destination side.
+    #[arg(long = "migration-mode", default_value = "find-paths")]
+    migration_mode: MigrationMode,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1316,6 +1326,7 @@ fn main() {
         on_restore_error: opt.on_restore_error,
         migration_verify_handles: opt.migration_verify_handles,
         migration_confirm_paths: opt.migration_confirm_paths,
+        migration_mode: opt.migration_mode,
         ..Default::default()
     };
 
