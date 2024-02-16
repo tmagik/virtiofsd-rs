@@ -891,6 +891,25 @@ struct Opt {
     /// This parameter is ignored on the source side.
     #[arg(long = "on-restore-error", default_value = "abort")]
     on_restore_error: OnRestoreError,
+
+    /// When migrating, have the source virtiofsd instance generate a file handle for every inode
+    /// it sends to the destination.  The destination will do the same for every inode it opens,
+    /// and verify that the handles match, thus ensuring it has opened the same inode as the
+    /// source.  Using this option protects against external parties renaming or replacing inodes
+    /// while migration is ongoing, which, without this option, can lead to data loss or
+    /// corruption, so it should always be used when other processes besides virtiofsd have write
+    /// access to the shared directory.
+    ///
+    /// Using this option requires that source and destination instance share the same directory on
+    /// the same filesystem, but necessarily that they run on the same host (when using a network
+    /// filesystem).
+    ///
+    /// This parameter is ignored on the destination side.
+    ///
+    /// File handles are per-filesystem unique identifiers for inodes that, besides the inode ID,
+    /// also include a generation ID to protect against inode ID reuse.
+    #[arg(long = "migration-verify-handles")]
+    migration_verify_handles: bool,
 }
 
 fn parse_compat(opt: Opt) -> Opt {
@@ -1283,6 +1302,7 @@ fn main() {
         posix_acl: opt.posix_acl,
         clean_noatime: !opt.preserve_noatime && !has_noatime_capability(),
         on_restore_error: opt.on_restore_error,
+        migration_verify_handles: opt.migration_verify_handles,
         ..Default::default()
     };
 

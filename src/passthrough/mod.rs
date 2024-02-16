@@ -304,6 +304,13 @@ pub struct Config {
     ///
     /// The default is `Abort`.
     pub on_restore_error: OnRestoreError,
+
+    /// Whether to store a file handle for each inode in the migration stream, alongside the
+    /// information on how to find the inode.  The destination must generate the file handle for
+    /// the inode it has opened and verify they match.
+    ///
+    /// The default is `false`.
+    pub migration_verify_handles: bool,
 }
 
 impl Default for Config {
@@ -329,6 +336,7 @@ impl Default for Config {
             security_label: false,
             clean_noatime: true,
             on_restore_error: OnRestoreError::Abort,
+            migration_verify_handles: false,
         }
     }
 }
