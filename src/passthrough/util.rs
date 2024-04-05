@@ -59,6 +59,10 @@ pub fn einval() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
+pub fn erofs() -> io::Error {
+    io::Error::from_raw_os_error(libc::EROFS)
+}
+
 /// Looks up an FD's path through /proc/self/fd
 pub fn get_path_by_fd(fd: &impl AsRawFd, proc_self_fd: &impl AsRawFd) -> io::Result<CString> {
     let fname = format!("{}\0", fd.as_raw_fd());
