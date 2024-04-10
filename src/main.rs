@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::convert::{self, TryFrom, TryInto};
 use std::ffi::CString;
 use std::fs::File;
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +23,8 @@ use virtiofsd::idmap::{GidMap, UidMap};
 use clap::{CommandFactory, Parser};
 
 use vhost::vhost_user::message::*;
+use vhost::vhost_user::Backend;
 use vhost::vhost_user::Error::Disconnected;
-use vhost::vhost_user::{Backend, Listener};
 use vhost_user_backend::bitmap::BitmapMmapRegion;
 use vhost_user_backend::Error::HandleRequest;
 use vhost_user_backend::{VhostUserBackend, VhostUserDaemon, VringMutex, VringState, VringT};
@@ -34,7 +34,9 @@ use virtio_bindings::bindings::virtio_ring::{
 };
 use virtio_queue::{DescriptorChain, QueueOwnedT};
 use virtiofsd::buffer_io::vring;
+use virtiofsd::dev_fuse::DevFuseServer;
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
+use virtiofsd::fuse_connection::FuseClientConnection;
 use virtiofsd::passthrough::read_only::PassthroughFsRo;
 use virtiofsd::passthrough::{
     self, CachePolicy, InodeFileHandlesMode, MigrationMode, MigrationOnError, PassthroughFs,
@@ -780,20 +782,26 @@ struct Opt {
     tag: Option<String>,
 
     /// vhost-user socket path [deprecated]
-    #[arg(long, required_unless_present_any = &["fd", "socket_path", "print_capabilities"])]
+    #[arg(long, required_unless_present_any = &["fd", "socket_path", "print_capabilities", "mountpoint"])]
     socket: Option<String>,
 
     /// vhost-user socket path
-    #[arg(long = "socket-path", required_unless_present_any = &["fd", "socket", "print_capabilities"])]
+    #[arg(long = "socket-path", required_unless_present_any = &["fd", "socket", "print_capabilities", "mountpoint"])]
     socket_path: Option<String>,
 
     /// Name of group for the vhost-user socket
-    #[arg(long = "socket-group", conflicts_with_all = &["fd", "print_capabilities"])]
+    #[arg(long = "socket-group", conflicts_with_all = &["fd", "print_capabilities", "mountpoint"])]
     socket_group: Option<String>,
 
     /// File descriptor for the listening socket
-    #[arg(long, required_unless_present_any = &["socket", "socket_path", "print_capabilities"], conflicts_with_all = &["socket_path", "socket"])]
+    #[arg(long, required_unless_present_any = &["socket", "socket_path", "print_capabilities", "mountpoint"], conflicts_with_all = &["socket_path", "socket", "mountpoint"])]
     fd: Option<RawFd>,
+
+    /// Mountpoint for mounting on the host: virtiofsd will act as a normal FUSE server and connect
+    /// to the host kernel instead of using virtio-fs to connect to a guest kernel, and mount its
+    /// exported filesystem on the given mountpoint.
+    #[arg(long, required_unless_present_any = &["socket", "socket_path", "fd", "print_capabilities"], conflicts_with_all = &["socket", "socket_path", "fd", "tag"])]
+    mountpoint: Option<String>,
 
     /// Maximum thread pool size. A value of "0" disables the pool
     #[arg(long, default_value = "0")]
@@ -1317,9 +1325,19 @@ fn main() {
 
     // We need to keep _pid_file around because it maintains a lock on the pid file
     // that prevents another daemon from using the same pid file.
-    let (listener, socket_path, _pid_file) = match opt.fd.as_ref() {
-        Some(fd) => unsafe { (Listener::from_raw_fd(*fd), None, None) },
-        None => {
+    let (fuse_con, socket_path, _pid_file) = match (opt.fd.as_ref(), opt.mountpoint.as_ref()) {
+        (Some(_), Some(_)) => unreachable!(), // guaranteed by clippy
+        (Some(fd), None) => (FuseClientConnection::new_vhost_user_fd(*fd), None, None),
+        (None, Some(mp)) => {
+            // Use same size for max_read and max_write (`MAX_BUFFER_SIZE`)
+            let con = DevFuseServer::new(opt.readonly, virtiofsd::server::MAX_BUFFER_SIZE as usize);
+            let fuse_con = FuseClientConnection::new_dev_fuse(con, mp).unwrap_or_else(|error| {
+                error!("{error}");
+                process::exit(1);
+            });
+            (fuse_con, None, None)
+        }
+        (None, None) => {
             // Set umask to ensure the socket is created with the right permissions
             let _umask_guard = oslib::ScopedUmask::new(umask);
 
@@ -1348,12 +1366,13 @@ fn main() {
                 process::exit(1);
             });
 
-            let listener = Listener::new(socket, true).unwrap_or_else(|error| {
-                error!("Error creating listener: {}", error);
-                process::exit(1);
-            });
+            let fuse_con =
+                FuseClientConnection::new_vhost_user_path(socket).unwrap_or_else(|error| {
+                    error!("Error creating listener: {}", error);
+                    process::exit(1);
+                });
 
-            (listener, Some(socket.clone()), Some(pid_file))
+            (fuse_con, Some(socket.clone()), Some(pid_file))
         }
     };
 
@@ -1395,7 +1414,7 @@ fn main() {
 
     // Enter the sandbox, from this point the process will be isolated (or not)
     // as chosen in '--sandbox'.
-    let listener = sandbox.enter(listener).unwrap_or_else(|error| {
+    let fuse_con = sandbox.enter(fuse_con).unwrap_or_else(|error| {
         error!("Error entering sandbox: {}", error);
         process::exit(1)
     });
@@ -1445,61 +1464,72 @@ fn main() {
             error!("Failed to create internal filesystem representation: {error:?}");
             process::exit(1);
         });
-        run_generic_fs(fs, listener, thread_pool_size, opt.tag);
+        run_generic_fs(fs, fuse_con, thread_pool_size, opt.tag);
     } else {
         let fs = PassthroughFs::new(fs_cfg).unwrap_or_else(|error| {
             error!("Failed to create internal filesystem representation: {error:?}");
             process::exit(1);
         });
-        run_generic_fs(fs, listener, thread_pool_size, opt.tag);
+        run_generic_fs(fs, fuse_con, thread_pool_size, opt.tag);
     }
 }
 
 // Use a generic function for the main loop so we don't need to use Box<dyn FileSystem>
 fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static>(
     fs: F,
-    listener: Listener,
+    fuse_con: FuseClientConnection,
     thread_pool_size: usize,
     tag: Option<String>,
 ) {
-    let fs_backend = Arc::new(
-        VhostUserFsBackend::new(fs, thread_pool_size, tag).unwrap_or_else(|error| {
-            error!("Error creating vhost-user backend: {}", error);
-            process::exit(1)
-        }),
-    );
+    match fuse_con {
+        FuseClientConnection::VhostUser(listener) => {
+            let fs_backend = Arc::new(
+                VhostUserFsBackend::new(fs, thread_pool_size, tag).unwrap_or_else(|error| {
+                    error!("Error creating vhost-user backend: {}", error);
+                    process::exit(1)
+                }),
+            );
 
-    let mut daemon = VhostUserDaemon::new(
-        String::from("virtiofsd-backend"),
-        fs_backend.clone(),
-        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
-    )
-    .unwrap();
+            let mut daemon = VhostUserDaemon::new(
+                String::from("virtiofsd-backend"),
+                fs_backend.clone(),
+                GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+            )
+            .unwrap();
 
-    info!("Waiting for vhost-user socket connection...");
+            info!("Waiting for vhost-user socket connection...");
 
-    if let Err(e) = daemon.start(listener) {
-        error!("Failed to start daemon: {:?}", e);
-        process::exit(1);
-    }
+            if let Err(e) = daemon.start(listener) {
+                error!("Failed to start daemon: {:?}", e);
+                process::exit(1);
+            }
 
-    info!("Client connected, servicing requests");
+            info!("Client connected, servicing requests");
 
-    if let Err(e) = daemon.wait() {
-        match e {
-            HandleRequest(Disconnected) => info!("Client disconnected, shutting down"),
-            _ => error!("Waiting for daemon failed: {:?}", e),
+            if let Err(e) = daemon.wait() {
+                match e {
+                    HandleRequest(Disconnected) => info!("Client disconnected, shutting down"),
+                    _ => error!("Waiting for daemon failed: {:?}", e),
+                }
+            }
+
+            let kill_evt = fs_backend
+                .thread
+                .read()
+                .unwrap()
+                .kill_evt
+                .try_clone()
+                .unwrap();
+            if let Err(e) = kill_evt.write(1) {
+                error!("Error shutting down worker thread: {:?}", e)
+            }
         }
-    }
 
-    let kill_evt = fs_backend
-        .thread
-        .read()
-        .unwrap()
-        .kill_evt
-        .try_clone()
-        .unwrap();
-    if let Err(e) = kill_evt.write(1) {
-        error!("Error shutting down worker thread: {:?}", e)
+        FuseClientConnection::DevFuse(mut con) => {
+            if let Err(e) = con.request_loop(fs) {
+                error!("FUSE request loop error: {e}");
+                process::exit(1);
+            }
+        }
     }
 }
