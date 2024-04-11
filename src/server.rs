@@ -3,8 +3,7 @@
 // found in the LICENSE file.
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
-use crate::buffer_io::vring::{Reader, Writer};
-use crate::buffer_io::{Reader as ReaderTrait, Writer as WriterTrait};
+use crate::buffer_io::{Reader, Writer};
 use crate::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, GetxattrReply,
     ListxattrReply, SecContext, SerializableFileSystem, ZeroCopyReader, ZeroCopyWriter,
@@ -15,7 +14,7 @@ use crate::{oslib, Error, Result};
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,9 +28,9 @@ const DIRENT_PADDING: [u8; 8] = [0; 8];
 const CURRENT_DIR_CSTR: &[u8] = b".";
 const PARENT_DIR_CSTR: &[u8] = b"..";
 
-struct ZcReader<'a>(Reader<'a>);
+struct ZcReader<R: Reader>(R);
 
-impl<'a> ZeroCopyReader for ZcReader<'a> {
+impl<R: Reader> ZeroCopyReader for ZcReader<R> {
     fn read_to(
         &mut self,
         f: &File,
@@ -43,21 +42,21 @@ impl<'a> ZeroCopyReader for ZcReader<'a> {
     }
 }
 
-impl<'a> io::Read for ZcReader<'a> {
+impl<R: Reader> io::Read for ZcReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
-struct ZcWriter<'a>(Writer<'a>);
+struct ZcWriter<W: Writer>(W);
 
-impl<'a> ZeroCopyWriter for ZcWriter<'a> {
+impl<W: Writer> ZeroCopyWriter for ZcWriter<W> {
     fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         self.0.write_from_at(f, count, off)
     }
 }
 
-impl<'a> io::Write for ZcWriter<'a> {
+impl<W: Writer> io::Write for ZcWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.write(buf)
     }
@@ -81,10 +80,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     #[allow(clippy::cognitive_complexity)]
-    pub fn handle_message<T: FsCacheReqHandler>(
+    pub fn handle_message<T: FsCacheReqHandler, R: Reader, W: Writer>(
         &self,
-        mut r: Reader,
-        w: Writer,
+        mut r: R,
+        w: W,
         vu_req: Option<&mut T>,
     ) -> Result<usize> {
         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -166,11 +165,11 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn setupmapping<T: FsCacheReqHandler>(
+    fn setupmapping<T: FsCacheReqHandler, R: Reader, W: Writer>(
         &self,
         in_header: InHeader,
-        mut r: Reader,
-        w: Writer,
+        mut r: R,
+        w: W,
         vu_req: Option<&mut T>,
     ) -> Result<usize> {
         if let Some(req) = vu_req {
@@ -204,11 +203,11 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn removemapping<T: FsCacheReqHandler>(
+    fn removemapping<T: FsCacheReqHandler, R: Reader, W: Writer>(
         &self,
         in_header: InHeader,
-        mut r: Reader,
-        w: Writer,
+        mut r: R,
+        w: W,
         vu_req: Option<&mut T>,
     ) -> Result<usize> {
         if let Some(req) = vu_req {
@@ -254,7 +253,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn lookup(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn lookup<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -278,7 +277,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
+    fn forget<R: Reader>(&self, in_header: InHeader, mut r: R) -> Result<usize> {
         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         self.fs
@@ -288,7 +287,7 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok(0)
     }
 
-    fn getattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn getattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let GetattrIn { flags, fh, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let handle = if (flags & GETATTR_FH) != 0 {
@@ -314,7 +313,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn setattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn setattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let setattr_in: SetattrIn = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let handle = if setattr_in.valid & FATTR_FH != 0 {
@@ -347,7 +346,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn readlink(&self, in_header: InHeader, w: Writer) -> Result<usize> {
+    fn readlink<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
         match self
             .fs
             .readlink(Context::from(in_header), in_header.nodeid.into())
@@ -360,7 +359,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn symlink(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn symlink<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         // Unfortunately the name and linkname are encoded one after another and
         // separated by a nul character.
         let len = (in_header.len as usize)
@@ -395,7 +394,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn mknod(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn mknod<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let MknodIn {
             mode, rdev, umask, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -432,7 +431,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn mkdir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn mkdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let MkdirIn { mode, umask } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let remaining_len = (in_header.len as usize)
@@ -466,7 +465,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn unlink(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn unlink<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -484,7 +483,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn rmdir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn rmdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -502,14 +501,14 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn do_rename(
+    fn do_rename<R: Reader, W: Writer>(
         &self,
         in_header: InHeader,
         msg_size: usize,
         newdir: u64,
         flags: u32,
-        mut r: Reader,
-        w: Writer,
+        mut r: R,
+        w: W,
     ) -> Result<usize> {
         let buflen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
@@ -541,13 +540,13 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn rename(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn rename<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let RenameIn { newdir } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         self.do_rename(in_header, size_of::<RenameIn>(), newdir, 0, r, w)
     }
 
-    fn rename2(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn rename2<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let Rename2In { newdir, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let flags =
@@ -556,7 +555,7 @@ impl<F: FileSystem + Sync> Server<F> {
         self.do_rename(in_header, size_of::<Rename2In>(), newdir, flags, r, w)
     }
 
-    fn link(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn link<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let LinkIn { oldnodeid } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let namelen = (in_header.len as usize)
@@ -582,7 +581,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn open(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn open<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let OpenIn {
             flags, open_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -608,7 +607,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn read(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
+    fn read<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, mut w: W) -> Result<usize> {
         let ReadIn {
             fh,
             offset,
@@ -655,7 +654,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn write(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn write<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let WriteIn {
             fh,
             offset,
@@ -701,7 +700,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn statfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
+    fn statfs<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
         match self
             .fs
             .statfs(Context::from(in_header), in_header.nodeid.into())
@@ -711,7 +710,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn release(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn release<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let ReleaseIn {
             fh,
             flags,
@@ -741,7 +740,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn fsync(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn fsync<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let FsyncIn {
             fh, fsync_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -758,7 +757,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn setxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn setxattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
         let (
             SetxattrIn {
@@ -821,7 +820,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn getxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn getxattr<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let GetxattrIn { size, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         let namelen = (in_header.len as usize)
@@ -859,7 +858,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn listxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn listxattr<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let GetxattrIn { size, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         if size > MAX_BUFFER_SIZE {
@@ -887,7 +891,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn removexattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn removexattr<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
@@ -907,7 +916,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn flush(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn flush<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let FlushIn { fh, lock_owner, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.flush(
@@ -921,7 +930,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn init(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn init<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let InitInCompat {
             major,
             minor,
@@ -1014,7 +1023,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn opendir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn opendir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self
@@ -1034,7 +1043,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn readdir(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
+    fn readdir<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        mut w: W,
+    ) -> Result<usize> {
         let ReadIn {
             fh, offset, size, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -1129,7 +1143,12 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok((dir_entry, entry))
     }
 
-    fn readdirplus(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
+    fn readdirplus<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        mut w: W,
+    ) -> Result<usize> {
         let ReadIn {
             fh, offset, size, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -1218,7 +1237,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn releasedir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn releasedir<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let ReleaseIn { fh, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.releasedir(
@@ -1232,7 +1256,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn fsyncdir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn fsyncdir<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let FsyncIn {
             fh, fsync_flags, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -1249,7 +1273,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn getlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn getlk<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.getlk() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1257,7 +1281,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn setlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn setlk<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.setlk() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1265,7 +1289,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn setlkw(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn setlkw<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.setlkw() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1273,7 +1297,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn access(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn access<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self
@@ -1285,7 +1309,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn create(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn create<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let CreateIn {
             flags,
             mode,
@@ -1353,7 +1377,7 @@ impl<F: FileSystem + Sync> Server<F> {
         0
     }
 
-    fn bmap(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn bmap<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.bmap() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1370,7 +1394,7 @@ impl<F: FileSystem + Sync> Server<F> {
         0
     }
 
-    fn ioctl(&self, in_header: InHeader, _r: Reader, w: Writer) -> Result<usize> {
+    fn ioctl<R: Reader, W: Writer>(&self, in_header: InHeader, _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.ioctl() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1378,7 +1402,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn poll(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn poll<R: Reader, W: Writer>(&self, in_header: InHeader, mut _r: R, w: W) -> Result<usize> {
         if let Err(e) = self.fs.poll() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1386,7 +1410,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn notify_reply(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
+    fn notify_reply<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut _r: R,
+        w: W,
+    ) -> Result<usize> {
         if let Err(e) = self.fs.notify_reply() {
             reply_error(e, in_header.unique, w)
         } else {
@@ -1394,7 +1423,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn batch_forget(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn batch_forget<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let BatchForgetIn { count, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         if let Some(size) = (count as usize).checked_mul(size_of::<ForgetOne>()) {
@@ -1428,7 +1462,12 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok(0)
     }
 
-    fn fallocate(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn fallocate<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let FallocateIn {
             fh,
             offset,
@@ -1450,7 +1489,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn lseek(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn lseek<R: Reader, W: Writer>(&self, in_header: InHeader, mut r: R, w: W) -> Result<usize> {
         let LseekIn {
             fh, offset, whence, ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -1471,7 +1510,12 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn copyfilerange(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn copyfilerange<R: Reader, W: Writer>(
+        &self,
+        in_header: InHeader,
+        mut r: R,
+        w: W,
+    ) -> Result<usize> {
         let CopyfilerangeIn {
             fh_in,
             off_in,
@@ -1506,7 +1550,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn syncfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
+    fn syncfs<W: Writer>(&self, in_header: InHeader, w: W) -> Result<usize> {
         match self
             .fs
             .syncfs(Context::from(in_header), in_header.nodeid.into())
@@ -1516,7 +1560,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn tmpfile(&self, in_header: InHeader, _r: Reader, w: Writer) -> Result<usize> {
+    fn tmpfile<R: Reader, W: Writer>(&self, in_header: InHeader, _r: R, w: W) -> Result<usize> {
         let e = self
             .fs
             .tmpfile()
@@ -1540,7 +1584,7 @@ impl<F: FileSystem + SerializableFileSystem + Sync> SerializableFileSystem for S
     }
 }
 
-fn reply_readdir(len: usize, unique: u64, mut w: Writer) -> Result<usize> {
+fn reply_readdir<W: Writer>(len: usize, unique: u64, mut w: W) -> Result<usize> {
     let out = OutHeader {
         len: (size_of::<OutHeader>() + len) as u32,
         error: 0,
@@ -1553,11 +1597,11 @@ fn reply_readdir(len: usize, unique: u64, mut w: Writer) -> Result<usize> {
     Ok(out.len as usize)
 }
 
-fn reply_ok<T: ByteValued>(
+fn reply_ok<T: ByteValued, W: Writer>(
     out: Option<T>,
     data: Option<&[u8]>,
     unique: u64,
-    mut w: Writer,
+    mut w: W,
 ) -> Result<usize> {
     let mut len = size_of::<OutHeader>();
 
@@ -1607,7 +1651,7 @@ fn strerror(error: i32) -> String {
     String::from_utf8(err_desc.to_vec()).unwrap_or_else(|_| "".to_owned())
 }
 
-fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
+fn reply_error<W: Writer>(e: io::Error, unique: u64, mut w: W) -> Result<usize> {
     let header = OutHeader {
         len: size_of::<OutHeader>() as u32,
         error: -e.raw_os_error().unwrap_or(libc::EIO),
@@ -1635,8 +1679,8 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
 }
 
-fn add_dirent(
-    cursor: &mut Writer,
+fn add_dirent<W: Writer>(
+    cursor: &mut W,
     max: usize,
     d: DirEntry,
     entry: Option<Entry>,
