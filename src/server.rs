@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
-use crate::descriptor_utils::{Reader, Writer};
+use crate::buffer_io::vring::{Reader, Writer};
 use crate::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, GetxattrReply,
     ListxattrReply, SecContext, SerializableFileSystem, ZeroCopyReader, ZeroCopyWriter,

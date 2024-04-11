@@ -5,7 +5,7 @@
 #[macro_use]
 extern crate log;
 
-pub mod descriptor_utils;
+pub mod buffer_io;
 pub mod file_traits;
 pub mod filesystem;
 pub mod fs_cache_req_handler;
