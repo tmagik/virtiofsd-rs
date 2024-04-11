@@ -12,6 +12,7 @@ use std::mem::{size_of, MaybeUninit};
 use std::{io, slice};
 use vm_memory::ByteValued;
 
+pub mod buffer;
 pub mod vring;
 
 /// Trait to read data (FUSE requests) from some form of buffer
