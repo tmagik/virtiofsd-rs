@@ -13,6 +13,7 @@ use std::{io, slice};
 use vm_memory::bitmap::BitmapSlice;
 use vm_memory::ByteValued;
 
+pub mod buffer;
 pub mod vring;
 
 /// Trait to read data (FUSE requests) from some form of buffer
