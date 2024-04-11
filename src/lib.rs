@@ -6,6 +6,7 @@
 extern crate log;
 
 pub mod buffer_io;
+pub mod dev_fuse;
 pub mod file_traits;
 pub mod filesystem;
 pub mod fs_cache_req_handler;

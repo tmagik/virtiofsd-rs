@@ -22,7 +22,7 @@ use std::time::Duration;
 use vm_memory::ByteValued;
 
 const FUSE_BUFFER_HEADER_SIZE: u32 = 0x1000;
-const MAX_BUFFER_SIZE: u32 = 1 << 20;
+pub const MAX_BUFFER_SIZE: u32 = 1 << 20;
 const DIRENT_PADDING: [u8; 8] = [0; 8];
 
 const CURRENT_DIR_CSTR: &[u8] = b".";
