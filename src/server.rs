@@ -4,6 +4,7 @@
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
 use crate::buffer_io::vring::{Reader, Writer};
+use crate::buffer_io::{Reader as ReaderTrait, Writer as WriterTrait};
 use crate::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, GetxattrReply,
     ListxattrReply, SecContext, SerializableFileSystem, ZeroCopyReader, ZeroCopyWriter,

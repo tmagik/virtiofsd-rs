@@ -4,18 +4,17 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
-use std::io::{self, Read, Write};
-use std::mem::{size_of, MaybeUninit};
+use std::fs::File;
 use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
-use std::{cmp, result};
+use std::{cmp, io, result};
 
 use vhost_user_backend::bitmap::BitmapMmapRegion;
 use virtio_queue::DescriptorChain;
 use vm_memory::bitmap::{Bitmap, BitmapSlice};
 use vm_memory::{
-    Address, ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
-    VolatileMemory, VolatileMemoryError, VolatileSlice,
+    Address, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion, VolatileMemory,
+    VolatileMemoryError, VolatileSlice,
 };
 
 use crate::file_traits::FileReadWriteAtVolatile;
@@ -230,58 +229,6 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
             },
         })
     }
-
-    /// Reads an object from the descriptor chain buffer.
-    pub fn read_obj<T: ByteValued>(&mut self) -> io::Result<T> {
-        let mut obj = MaybeUninit::<T>::uninit();
-
-        // Safe because `MaybeUninit` guarantees that the pointer is valid for
-        // `size_of::<T>()` bytes.
-        let buf = unsafe {
-            ::std::slice::from_raw_parts_mut(obj.as_mut_ptr() as *mut u8, size_of::<T>())
-        };
-
-        self.read_exact(buf)?;
-
-        // Safe because any type that implements `ByteValued` can be considered initialized
-        // even if it is filled with random data.
-        Ok(unsafe { obj.assume_init() })
-    }
-
-    /// Reads data from the descriptor chain buffer into a File at offset `off`.
-    /// Returns the number of bytes read from the descriptor chain buffer.
-    /// The number of bytes read can be less than `count` if there isn't
-    /// enough data in the descriptor chain buffer.
-    pub fn read_to_at<F: FileReadWriteAtVolatile<B>>(
-        &mut self,
-        dst: F,
-        count: usize,
-        off: u64,
-        flags: Option<oslib::WritevFlags>,
-    ) -> io::Result<usize> {
-        self.buffer.consume(count, |bufs| {
-            dst.write_vectored_at_volatile(bufs, off, flags)
-        })
-    }
-
-    /// Returns number of bytes available for reading.  May return an error if the combined
-    /// lengths of all the buffers in the DescriptorChain would cause an integer overflow.
-    pub fn available_bytes(&self) -> usize {
-        self.buffer.available_bytes()
-    }
-
-    /// Returns number of bytes already read from the descriptor chain buffer.
-    pub fn bytes_read(&self) -> usize {
-        self.buffer.bytes_consumed()
-    }
-
-    /// Splits this `Reader` into two at the given offset in the `DescriptorChain` buffer.
-    /// After the split, `self` will be able to read up to `offset` bytes while the returned
-    /// `Reader` can read up to `available_bytes() - offset` bytes.  Returns an error if
-    /// `offset > self.available_bytes()`.
-    pub fn split_at(&mut self, offset: usize) -> Result<Reader<'a, B>> {
-        self.buffer.split_at(offset).map(|buffer| Reader { buffer })
-    }
 }
 
 impl<'a, B: BitmapSlice> io::Read for Reader<'a, B> {
@@ -307,13 +254,41 @@ impl<'a, B: BitmapSlice> io::Read for Reader<'a, B> {
     }
 }
 
+impl<'a, B: BitmapSlice> super::Reader for Reader<'a, B> {
+    type Error = Error;
+
+    fn available_bytes(&self) -> usize {
+        self.buffer.available_bytes()
+    }
+
+    fn bytes_read(&self) -> usize {
+        self.buffer.bytes_consumed()
+    }
+
+    fn read_to_at(
+        &mut self,
+        dst: &File,
+        count: usize,
+        off: u64,
+        flags: Option<oslib::WritevFlags>,
+    ) -> io::Result<usize> {
+        self.buffer.consume(count, |bufs| {
+            dst.write_vectored_at_volatile(bufs, off, flags)
+        })
+    }
+
+    fn split_at(&mut self, offset: usize) -> Result<Reader<'a, B>> {
+        self.buffer.split_at(offset).map(|buffer| Reader { buffer })
+    }
+}
+
 /// Provides high-level interface over the sequence of memory regions
 /// defined by writable descriptors in the descriptor chain.
 ///
 /// Note that virtio spec requires driver to place any device-writable
 /// descriptors after any device-readable descriptors (2.6.4.2 in Virtio Spec v1.1).
-/// Writer will start iterating the descriptors from the first writable one and will
-/// assume that all following descriptors are writable.
+/// Writer will start iterating the descriptors from the first writable one
+/// and will assume that all following descriptors are writable.
 #[derive(Clone)]
 pub struct Writer<'a, B = BitmapMmapRegion> {
     buffer: DescriptorChainConsumer<'a, B>,
@@ -361,44 +336,6 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
             },
         })
     }
-
-    /// Writes an object to the descriptor chain buffer.
-    pub fn write_obj<T: ByteValued>(&mut self, val: T) -> io::Result<()> {
-        self.write_all(val.as_slice())
-    }
-
-    /// Returns number of bytes available for writing.  May return an error if the combined
-    /// lengths of all the buffers in the DescriptorChain would cause an overflow.
-    pub fn available_bytes(&self) -> usize {
-        self.buffer.available_bytes()
-    }
-
-    /// Writes data to the descriptor chain buffer from a File at offset `off`.
-    /// Returns the number of bytes written to the descriptor chain buffer.
-    /// The number of bytes written can be less than `count` if
-    /// there isn't enough data in the descriptor chain buffer.
-    pub fn write_from_at<F: FileReadWriteAtVolatile<B>>(
-        &mut self,
-        src: F,
-        count: usize,
-        off: u64,
-    ) -> io::Result<usize> {
-        self.buffer
-            .consume(count, |bufs| src.read_vectored_at_volatile(bufs, off))
-    }
-
-    /// Returns number of bytes already written to the descriptor chain buffer.
-    pub fn bytes_written(&self) -> usize {
-        self.buffer.bytes_consumed()
-    }
-
-    /// Splits this `Writer` into two at the given offset in the `DescriptorChain` buffer.
-    /// After the split, `self` will be able to write up to `offset` bytes while the returned
-    /// `Writer` can write up to `available_bytes() - offset` bytes.  Returns an error if
-    /// `offset > self.available_bytes()`.
-    pub fn split_at(&mut self, offset: usize) -> Result<Writer<'a, B>> {
-        self.buffer.split_at(offset).map(|buffer| Writer { buffer })
-    }
 }
 
 impl<'a, B: BitmapSlice> io::Write for Writer<'a, B> {
@@ -430,6 +367,27 @@ impl<'a, B: BitmapSlice> io::Write for Writer<'a, B> {
     }
 }
 
+impl<'a, B: BitmapSlice> super::Writer for Writer<'a, B> {
+    type Error = Error;
+
+    fn available_bytes(&self) -> usize {
+        self.buffer.available_bytes()
+    }
+
+    fn bytes_written(&self) -> usize {
+        self.buffer.bytes_consumed()
+    }
+
+    fn write_from_at(&mut self, src: &File, count: usize, off: u64) -> io::Result<usize> {
+        self.buffer
+            .consume(count, |bufs| src.read_vectored_at_volatile(bufs, off))
+    }
+
+    fn split_at(&mut self, offset: usize) -> Result<Writer<'a, B>> {
+        self.buffer.split_at(offset).map(|buffer| Writer { buffer })
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum DescriptorType {
     Readable,
@@ -440,7 +398,7 @@ pub enum DescriptorType {
 mod tests {
     use super::*;
     use virtio_queue::{Queue, QueueOwnedT, QueueT};
-    use vm_memory::{Bytes, GuestAddress, Le16, Le32, Le64};
+    use vm_memory::{ByteValued, Bytes, GuestAddress, Le16, Le32, Le64};
 
     const VIRTQ_DESC_F_NEXT: u16 = 0x1;
     const VIRTQ_DESC_F_WRITE: u16 = 0x2;
