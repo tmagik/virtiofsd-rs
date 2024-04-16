@@ -33,7 +33,7 @@ use virtio_bindings::bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
 };
 use virtio_queue::{DescriptorChain, QueueOwnedT};
-use virtiofsd::buffer_io::vring::{Error as VufDescriptorError, Reader, Writer};
+use virtiofsd::buffer_io::vring;
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
 use virtiofsd::passthrough::read_only::PassthroughFsRo;
 use virtiofsd::passthrough::{
@@ -91,9 +91,9 @@ enum Error {
     /// Processing queue failed.
     ProcessQueue(VhostUserFsError),
     /// Creating a queue reader failed.
-    QueueReader(VufDescriptorError),
+    QueueReader(vring::Error),
     /// Creating a queue writer failed.
-    QueueWriter(VufDescriptorError),
+    QueueWriter(vring::Error),
     /// The unshare(CLONE_FS) call failed.
     UnshareCloneFs(io::Error),
     /// Invalid tag name
@@ -251,10 +251,10 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
                 let mem = atomic_mem.memory();
                 let head_index = worker_desc.head_index();
 
-                let reader = Reader::new(&mem, worker_desc.clone())
+                let reader = vring::Reader::new(&mem, worker_desc.clone())
                     .map_err(Error::QueueReader)
                     .unwrap();
-                let writer = Writer::new(&mem, worker_desc.clone())
+                let writer = vring::Writer::new(&mem, worker_desc.clone())
                     .map_err(Error::QueueWriter)
                     .unwrap();
 
@@ -292,10 +292,10 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
 
             let head_index = chain.head_index();
 
-            let reader = Reader::new(&mem, chain.clone())
+            let reader = vring::Reader::new(&mem, chain.clone())
                 .map_err(Error::QueueReader)
                 .unwrap();
-            let writer = Writer::new(&mem, chain.clone())
+            let writer = vring::Writer::new(&mem, chain.clone())
                 .map_err(Error::QueueWriter)
                 .unwrap();
 
