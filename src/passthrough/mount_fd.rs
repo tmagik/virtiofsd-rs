@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 pub struct MountFd {
     map: Weak<RwLock<HashMap<MountId, Weak<MountFd>>>>,
-    mount_id: MountId,
+    /// Mount ID of the corresponding mount; may be `None` if that ID is unknown (because this
+    /// `MountFd` has been created with `::new_incoming()`).  In that case, `map` should be an
+    /// empty link (`Weak::new()`) and this `MountFd` must not be present in any `MountFds` map.
+    mount_id: Option<MountId>,
     file: File,
 }
 
@@ -41,6 +44,27 @@ pub struct MountFds {
 impl MountFd {
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Create a `MountFd` for file handles from the migration source: That source gives us a
+    /// mapping of its mount IDs to paths inside of the shared directory, assuming that the mount
+    /// points are the same on source and destination.  The mount IDs are not valid on the
+    /// destination (i.e. here), but we use them to associate the source's file handles with these
+    /// `MountFd`s.
+    pub fn new_incoming(mount_file: File) -> Arc<Self> {
+        Arc::new(MountFd {
+            map: Weak::new(),
+            // Mount IDs from the migration source are not necessarily valid here, so keep this
+            // empty
+            mount_id: None,
+            file: mount_file,
+        })
+    }
+
+    /// Check whether this `MountFd` came from a migration source, i.e. does not necessarily
+    /// correspond to any mount ID on this host.
+    pub fn was_incoming(&self) -> bool {
+        self.mount_id.is_none()
     }
 }
 
@@ -85,9 +109,15 @@ pub type MPRResult<T> = Result<T, MPRError>;
 
 impl Drop for MountFd {
     fn drop(&mut self) {
+        // If `self.mount_id.is_none()`, this is an "incoming" mount FD, i.e. one that is not in
+        // any `MountFds` map.  Nothing to do then.
+        let Some(mount_id) = self.mount_id else {
+            return;
+        };
+
         debug!(
             "Dropping MountFd: mount_id={}, mount_fd={}",
-            self.mount_id,
+            mount_id,
             self.file.as_raw_fd(),
         );
 
@@ -99,8 +129,8 @@ impl Drop for MountFd {
             // After the refcount reaches zero and before we lock the map, there's a window where
             // the value can be concurrently replaced by a `Weak` pointer to a new `MountFd`.
             // Therefore, only remove the value if the refcount in the map is zero, too.
-            if let Some(0) = map.get(&self.mount_id).map(Weak::strong_count) {
-                map.remove(&self.mount_id);
+            if let Some(0) = map.get(&mount_id).map(Weak::strong_count) {
+                map.remove(&mount_id);
             }
         }
     }
@@ -307,7 +337,7 @@ impl MountFds {
                 );
                 let mount_fd = Arc::new(MountFd {
                     map: Arc::downgrade(&self.map),
-                    mount_id,
+                    mount_id: Some(mount_id),
                     file,
                 });
                 mount_fds_locked.insert(mount_id, Arc::downgrade(&mount_fd));
@@ -319,7 +349,7 @@ impl MountFds {
     }
 
     /// Given a mount ID, return the mount root path (by reading `/proc/self/mountinfo`)
-    fn get_mount_root(&self, mount_id: MountId) -> MPRResult<String> {
+    pub fn get_mount_root(&self, mount_id: MountId) -> MPRResult<String> {
         let mountinfo = {
             let mountinfo_file = &mut *self.mountinfo.lock().unwrap();
 

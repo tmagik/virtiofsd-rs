@@ -126,6 +126,12 @@ impl OpenableFileHandle {
     pub fn open(&self, flags: libc::c_int) -> io::Result<File> {
         oslib::open_by_handle_at(self.mount_fd.file(), &self.handle.handle, flags)
     }
+
+    /// Check whether this handle came from a migration source, in which case its mount ID does not
+    /// correspond to any mount ID on this host.
+    pub fn was_incoming(&self) -> bool {
+        self.mount_fd.was_incoming()
+    }
 }
 
 impl SerializableFileHandle {
@@ -164,6 +170,29 @@ impl SerializableFileHandle {
         } else {
             self.require_equal_without_mount_id(other)
         }
+    }
+
+    pub fn mount_id(&self) -> u64 {
+        self.mnt_id
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.handle
+    }
+
+    pub fn handle_type(&self) -> i32 {
+        self.handle_type
+    }
+
+    pub fn to_openable(&self, mount_fd: Arc<MountFd>) -> io::Result<OpenableFileHandle> {
+        let c_handle: oslib::CFileHandle = self.try_into()?;
+        Ok(OpenableFileHandle {
+            handle: FileHandle {
+                mnt_id: self.mnt_id,
+                handle: c_handle,
+            },
+            mount_fd,
+        })
     }
 }
 

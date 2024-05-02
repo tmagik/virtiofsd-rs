@@ -51,7 +51,7 @@ impl SerializableFileSystem for PassthroughFs {
     fn serialize(&self, mut state_pipe: File) -> io::Result<()> {
         self.track_migration_info.store(false, Ordering::Relaxed);
 
-        let state = serialized::PassthroughFs::V1(self.try_into()?);
+        let state = serialized::PassthroughFs::V2(self.try_into()?);
         self.inodes.clear_migration_info();
         let serialized: Vec<u8> = state.try_into()?;
         state_pipe.write_all(&serialized)?;
@@ -63,6 +63,7 @@ impl SerializableFileSystem for PassthroughFs {
         state_pipe.read_to_end(&mut serialized)?;
         match serialized::PassthroughFs::try_from(serialized)? {
             serialized::PassthroughFs::V1(state) => state.apply(self)?,
+            serialized::PassthroughFs::V2(state) => state.apply(self)?,
         };
         Ok(())
     }

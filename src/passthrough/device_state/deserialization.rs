@@ -11,13 +11,14 @@ use crate::passthrough::device_state::preserialization::HandleMigrationInfo;
 use crate::passthrough::device_state::serialized;
 use crate::passthrough::file_handle::SerializableFileHandle;
 use crate::passthrough::inode_store::{InodeData, InodeIds, StrongInodeReference};
+use crate::passthrough::mount_fd::MountFd;
 use crate::passthrough::stat::statx;
 use crate::passthrough::util::{openat, printable_fd};
 use crate::passthrough::{
-    FileOrHandle, HandleData, HandleDataFile, MigrationOnError, PassthroughFs,
+    FileOrHandle, HandleData, HandleDataFile, InodeFileHandlesMode, MigrationOnError, PassthroughFs,
 };
-use crate::util::{other_io_error, ErrorContext};
-use std::collections::BTreeMap;
+use crate::util::{other_io_error, ErrorContext, ResultErrorContext};
+use std::collections::{BTreeMap, HashMap};
 use std::convert::{TryFrom, TryInto};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,11 +36,66 @@ impl TryFrom<Vec<u8>> for serialized::PassthroughFs {
 impl serialized::PassthroughFsV1 {
     /// Apply the state represented in `self: PassthroughFsV1` to the given actual filesystem state
     /// `fs: &PassthroughFs` (i.e. restore the inode store, open handles, etc.)
-    pub(super) fn apply(mut self, fs: &PassthroughFs) -> io::Result<()> {
+    pub(super) fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
+        self.apply_with_mount_paths(fs, HashMap::new())
+    }
+
+    /// Actually does the work, taking an additional `mount_paths` argument that maps mount IDs in
+    /// file handles in the serialized data to paths relative to the shared directory (not present
+    /// in the V1 structure, but present in V2)
+    fn apply_with_mount_paths(
+        mut self,
+        fs: &PassthroughFs,
+        mount_paths: HashMap<u64, String>,
+    ) -> io::Result<()> {
         // Apply options as negotiated with the guest on the source
         self.negotiated_opts.apply(fs)?;
 
         fs.inodes.clear();
+
+        let mount_fds: HashMap<u64, Arc<MountFd>> = if self.inodes.is_empty()
+            || mount_paths.is_empty()
+        {
+            // No nodes or mount paths given?  We will not need this map, just create an empty one
+            HashMap::new()
+        } else {
+            // Deserialize the root inode first; every path in `mount_paths` is relative to it, so
+            // we must have it open to deserialize the mount FD map
+            let Some((root_index, _)) = self
+                .inodes
+                .iter()
+                .enumerate()
+                .find(|(_, inode)| inode.id == fuse::ROOT_ID)
+            else {
+                return Err(other_io_error("Received no root node from the source"));
+            };
+            self.inodes
+                .swap_remove(root_index)
+                .deserialize_root_node(fs)?;
+
+            let root_node = fs.inodes.get(fuse::ROOT_ID).unwrap();
+            let root_node_file = root_node
+                .get_file()
+                .err_context(|| "Cannot open shared directory")?;
+
+            mount_paths.into_iter().filter_map(|(mount_id, mount_path)| {
+                // Not documented in the man page, but mount FDs must be opened with `O_RDONLY`
+                // (not just `O_PATH`)
+                match openat(&root_node_file, &mount_path, libc::O_RDONLY) {
+                    Ok(fd) => {
+                        let mount_fd = MountFd::new_incoming(fd);
+                        Some((mount_id, mount_fd))
+                    }
+                    Err(err) => {
+                        warn!(
+                            "Failed to open path {mount_path} to open file handles for mount ID {mount_id}: {err}; \
+                            will not be able to open inodes represented by file handles on that mount"
+                        );
+                        None
+                    }
+                }
+            }).collect()
+        };
 
         // Some inodes may depend on other inodes being deserialized before them, so trying to
         // deserialize them without their dependency being fulfilled will return `false` below,
@@ -51,7 +107,7 @@ impl serialized::PassthroughFsV1 {
             let mut i = 0;
             let mut processed_any = false;
             while i < self.inodes.len() {
-                if self.inodes[i].deserialize_with_fs(fs)? {
+                if self.inodes[i].deserialize_with_fs(fs, &mount_fds)? {
                     // All good
                     self.inodes.swap_remove(i);
                     processed_any = true;
@@ -80,6 +136,12 @@ impl serialized::PassthroughFsV1 {
         fs.next_handle.store(self.next_handle, Ordering::Relaxed);
 
         Ok(())
+    }
+}
+
+impl serialized::PassthroughFsV2 {
+    pub(super) fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
+        self.v1.apply_with_mount_paths(fs, self.mount_paths)
     }
 }
 
@@ -132,7 +194,11 @@ impl serialized::Inode {
     /// Deserialize this inode into `fs`'s inode store.  Return `Ok(true)` on success, `Err(_)` on
     /// error, and `Ok(false)` when there is a dependency to another inode that has not yet been
     /// deserialized, so deserialization should be re-attempted later.
-    fn deserialize_with_fs(&self, fs: &PassthroughFs) -> io::Result<bool> {
+    fn deserialize_with_fs(
+        &self,
+        fs: &PassthroughFs,
+        mount_fds: &HashMap<u64, Arc<MountFd>>,
+    ) -> io::Result<bool> {
         match &self.location {
             serialized::InodeLocation::RootNode => {
                 if self.id != fuse::ROOT_ID {
@@ -204,6 +270,21 @@ impl serialized::Inode {
 
                 let inode_data = self
                     .deserialize_path(fs, shared_dir, filename)
+                    .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
+
+                fs.inodes.new_inode(inode_data)?;
+                Ok(true)
+            }
+
+            serialized::InodeLocation::FileHandle { handle } => {
+                if self.id == fuse::ROOT_ID {
+                    return Err(other_io_error(
+                        "Refusing to use file handle given for root node".to_string(),
+                    ));
+                }
+
+                let inode_data = self
+                    .deserialize_file_handle(fs, mount_fds, handle)
                     .or_else(|err| self.deserialize_invalid_inode(fs, err))?;
 
                 fs.inodes.new_inode(inode_data)?;
@@ -331,6 +412,44 @@ impl serialized::Inode {
                 "Inode {} is not the same inode as in the migration source: {}",
                 self.id, err
             ))
+        })
+    }
+
+    fn deserialize_file_handle(
+        &self,
+        fs: &PassthroughFs,
+        mount_fds: &HashMap<u64, Arc<MountFd>>,
+        handle: &SerializableFileHandle,
+    ) -> io::Result<InodeData> {
+        let mount_id = handle.mount_id();
+        let mfd = mount_fds
+            .get(&mount_id)
+            .ok_or_else(|| other_io_error(format!("Unknown mount ID {mount_id}")))?;
+        let ofh = handle.to_openable(Arc::clone(mfd))?;
+
+        let fd = ofh
+            .open(libc::O_PATH)
+            .err_context(|| "Opening file handle")?;
+        let st = statx(&fd, None).err_context(|| "stat")?;
+
+        let file_or_handle = match fs.cfg.inode_file_handles {
+            InodeFileHandlesMode::Never => FileOrHandle::File(fd),
+            InodeFileHandlesMode::Mandatory | InodeFileHandlesMode::Prefer => {
+                FileOrHandle::Handle(ofh)
+            }
+        };
+
+        Ok(InodeData {
+            inode: self.id,
+            file_or_handle,
+            refcount: AtomicU64::new(self.refcount),
+            ids: InodeIds {
+                ino: st.st.st_ino,
+                dev: st.st.st_dev,
+                mnt_id: st.mnt_id,
+            },
+            mode: st.st.st_mode,
+            migration_info: Mutex::new(None),
         })
     }
 }

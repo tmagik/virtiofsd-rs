@@ -8,6 +8,7 @@ use crate::passthrough::file_handle::SerializableFileHandle;
 use crate::passthrough::inode_store::Inode as InodeId;
 use crate::passthrough::Handle as HandleId;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Full serialized device state (for `PassthroughFs`).  This is an enum so in case incompatible
 /// changes have to be made, new version variants can be added while still being able to migrate
@@ -16,6 +17,9 @@ use serde::{Deserialize, Serialize};
 pub(super) enum PassthroughFs {
     /// Initial version
     V1(PassthroughFsV1),
+
+    /// Version with mount point paths (for migrating file handles)
+    V2(PassthroughFsV2),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -32,6 +36,15 @@ pub(super) struct PassthroughFsV1 {
 
     /// Remember which options have been negotiated during INIT
     pub(super) negotiated_opts: NegotiatedOpts,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PassthroughFsV2 {
+    pub(super) v1: PassthroughFsV1,
+
+    /// For file handles, this is a map of mount IDs to paths on the respective filesystem to get a
+    /// mount FD for use with `open_by_handle_at()`.
+    pub(super) mount_paths: HashMap<u64, String>,
 }
 
 /// Options that can be negotiated during INIT, i.e. ones for which we must remember whether we
@@ -93,6 +106,10 @@ pub(super) enum InodeLocation {
         /// Filename relative to the shared directory root node.  Stored in UTF-8, just like
         /// `Path.filename`.
         filename: String,
+    },
+
+    FileHandle {
+        handle: SerializableFileHandle,
     },
 }
 

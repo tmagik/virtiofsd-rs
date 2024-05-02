@@ -5,12 +5,14 @@
 use crate::passthrough::file_handle::{FileOrHandle, SerializableFileHandle};
 use crate::passthrough::inode_store::StrongInodeReference;
 use crate::passthrough::{self, MigrationMode, PassthroughFs};
+use crate::util::ResultErrorContext;
 use std::convert::TryInto;
 use std::ffi::CStr;
 use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+pub mod file_handles;
 pub mod find_paths;
 pub mod proc_paths;
 
@@ -35,6 +37,8 @@ pub(in crate::passthrough) enum InodeLocation {
     /// Inode is represented by its parent directory and its filename therein, allowing the
     /// destination to `openat(2)` it
     Path(find_paths::InodePath),
+
+    FileHandle(file_handles::FileHandle),
 }
 
 /// Precursor to `SerializableHandleRepresentation` that is constructed while serialization is
@@ -63,6 +67,7 @@ pub(super) fn new_constructor<'a>(
     match fs.cfg.migration_mode {
         MigrationMode::FindPaths => Box::new(find_paths::Constructor::new(fs, cancel)),
         MigrationMode::ProcPaths => Box::new(proc_paths::Constructor::new(fs, cancel)),
+        MigrationMode::FileHandles => Box::new(file_handles::Constructor::new(fs, cancel)),
     }
 }
 
@@ -78,6 +83,17 @@ impl InodeMigrationInfo {
         let location: InodeLocation = match fs_cfg.migration_mode {
             MigrationMode::FindPaths | MigrationMode::ProcPaths => {
                 find_paths::InodePath::new_cstr(parent_ref, filename)?.into()
+            }
+
+            MigrationMode::FileHandles => {
+                let handle = file_or_handle.try_into().err_context(|| {
+                    format!(
+                        "(inode {})/{:?}: Failed to generate file handle",
+                        parent_ref.get().inode,
+                        filename,
+                    )
+                })?;
+                file_handles::FileHandle::new(handle).into()
             }
         };
         Self::new_internal(fs_cfg, location, || file_or_handle.try_into())
@@ -116,6 +132,7 @@ impl InodeMigrationInfo {
         match self.location {
             InodeLocation::RootNode => (),
             InodeLocation::Path(p) => p.for_each_strong_reference(f),
+            InodeLocation::FileHandle(fh) => fh.for_each_strong_reference(f),
         }
     }
 }

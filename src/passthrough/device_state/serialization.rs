@@ -12,14 +12,23 @@ use crate::passthrough::device_state::preserialization::{
 use crate::passthrough::device_state::serialized;
 use crate::passthrough::file_handle::{FileHandle, SerializableFileHandle};
 use crate::passthrough::inode_store::InodeData;
+use crate::passthrough::mount_fd::MountFds;
 use crate::passthrough::stat::statx;
 use crate::passthrough::util::relative_path;
-use crate::passthrough::{Handle, HandleData, PassthroughFs};
+use crate::passthrough::{Handle, HandleData, MigrationMode, PassthroughFs};
 use crate::util::{other_io_error, ResultErrorContext};
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::sync::atomic::Ordering;
+
+struct MountPathsBuilder<'a> {
+    /// Reference to `PassthroughFs.mount_fds`
+    mount_fds: &'a MountFds,
+    /// Path of the shared directory
+    shared_dir_path: &'a CStr,
+}
 
 impl TryFrom<serialized::PassthroughFs> for Vec<u8> {
     type Error = io::Error;
@@ -30,7 +39,7 @@ impl TryFrom<serialized::PassthroughFs> for Vec<u8> {
     }
 }
 
-impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
+impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV2 {
     type Error = io::Error;
 
     /// Serialize `fs`, assuming it has been prepared for serialization (i.e. all inodes must have
@@ -38,9 +47,9 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
     fn try_from(fs: &PassthroughFs) -> io::Result<Self> {
         let handles_map = fs.handles.read().unwrap();
 
-        let inodes = if let Some(shared_dir) = fs.inodes.get(fuse::ROOT_ID) {
+        let (inodes, mount_paths) = if let Some(shared_dir) = fs.inodes.get(fuse::ROOT_ID) {
             let shared_dir_path = shared_dir.get_path(&fs.proc_self_fd);
-            fs.inodes.map(|inode| {
+            let inodes = fs.inodes.map(|inode| {
                 inode
                     .as_ref()
                     .as_serialized(fs, &shared_dir, &shared_dir_path)
@@ -56,7 +65,32 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
                             file_handle: None,
                         }
                     })
-            })
+            });
+
+            let mount_paths = if fs.cfg.migration_mode == MigrationMode::FileHandles {
+                // If we have file handles in the serialized data, `mount_fds` must be present;
+                // `PassthroughFs::new()` is expected to create `mount_fds` if the migration mode
+                // is set to "file-handles".
+                let Some(mount_fds) = fs.mount_fds.as_ref() else {
+                    return Err(other_io_error("No mount FD map found"));
+                };
+
+                match shared_dir_path {
+                    Ok(sdp) => MountPathsBuilder::new(mount_fds, &sdp).build(inodes.iter()),
+                    Err(err) => {
+                        warn!(
+                            "Failed to get shared directory path: {err}; \
+                            will not be able to migrate any inodes"
+                        );
+                        HashMap::new()
+                    }
+                }
+            } else {
+                // No need for mount paths outside of file-handles migration mode
+                HashMap::new()
+            };
+
+            (inodes, mount_paths)
         } else {
             // When unmounted, we will not have a root node, that's OK.  But there should not be
             // any other nodes either then.
@@ -65,7 +99,7 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
                     "Root node (shared directory) not in inode store".to_string(),
                 ));
             };
-            Vec::new()
+            (Vec::new(), HashMap::new())
         };
 
         let handles = handles_map
@@ -73,14 +107,18 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
             .map(|(handle, data)| (*handle, data.as_ref()).into())
             .collect();
 
-        Ok(serialized::PassthroughFsV1 {
-            inodes,
-            next_inode: fs.next_inode.load(Ordering::Relaxed),
+        Ok(serialized::PassthroughFsV2 {
+            v1: serialized::PassthroughFsV1 {
+                inodes,
+                next_inode: fs.next_inode.load(Ordering::Relaxed),
 
-            handles,
-            next_handle: fs.next_handle.load(Ordering::Relaxed),
+                handles,
+                next_handle: fs.next_handle.load(Ordering::Relaxed),
 
-            negotiated_opts: fs.into(),
+                negotiated_opts: fs.into(),
+            },
+
+            mount_paths,
         })
     }
 }
@@ -196,6 +234,12 @@ impl InodeMigrationInfo {
 
                 serialized::InodeLocation::Path { parent, filename }
             }
+
+            preserialization::InodeLocation::FileHandle(
+                preserialization::file_handles::FileHandle { handle },
+            ) => serialized::InodeLocation::FileHandle {
+                handle: handle.clone(),
+            },
         })
     }
 
@@ -317,5 +361,74 @@ impl From<&HandleMigrationInfo> for serialized::HandleSource {
                 serialized::HandleSource::OpenInode { flags: *flags }
             }
         }
+    }
+}
+
+impl<'a> MountPathsBuilder<'a> {
+    fn new(mount_fds: &'a MountFds, shared_dir_path: &'a CStr) -> Self {
+        MountPathsBuilder {
+            mount_fds,
+            shared_dir_path,
+        }
+    }
+
+    fn get_mount_path(&mut self, mnt_id: u64) -> io::Result<String> {
+        let path = self
+            .mount_fds
+            .get_mount_root(mnt_id)
+            .map_err(other_io_error)?;
+        // Clone `path` so we can still use it in the error message
+        let c_path = CString::new(path.clone())
+            .map_err(|_| other_io_error(format!("Cannot convert path ({path}) to C string")))?;
+        let c_relative_path = match relative_path(&c_path, self.shared_dir_path) {
+            Ok(rp) => rp,
+            // Error means the path is outside of the shared directory.  Return the shared
+            // directory itself, then.
+            Err(_) => return Ok(".".to_string()),
+        };
+        let relative_path = c_relative_path.to_str().map_err(|_| {
+            other_io_error(format!(
+                "Path {c_relative_path:?} cannot be converted to UTF-8"
+            ))
+        })?;
+
+        if relative_path.is_empty() {
+            Ok(".".to_string())
+        } else {
+            Ok(relative_path.to_string())
+        }
+    }
+
+    fn build<'b, I: Iterator<Item = &'b serialized::Inode>>(
+        mut self,
+        iter: I,
+    ) -> HashMap<u64, String> {
+        let mount_ids = iter.filter_map(|si| match &si.location {
+            serialized::InodeLocation::FileHandle { handle } => Some(handle.mount_id()),
+            _ => None,
+        });
+
+        // Keep the mount IDs we've tried to convert into paths so we report any errors only once
+        // per mount ID
+        let mut mount_ids_done = HashSet::new();
+        let mut map = HashMap::new();
+        for mount_id in mount_ids {
+            if mount_ids_done.contains(&mount_id) {
+                continue;
+            }
+
+            match self.get_mount_path(mount_id) {
+                Ok(path) => {
+                    map.insert(mount_id, path);
+                }
+                Err(err) => warn!(
+                    "Failed to get mount ID {mount_id}'s root: {err}; \
+                    will not be able to migrate inodes on this filesystem"
+                ),
+            }
+            mount_ids_done.insert(mount_id);
+        }
+
+        map
     }
 }

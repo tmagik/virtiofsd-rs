@@ -179,6 +179,8 @@ pub enum MigrationMode {
 
     /// Look up inodes' paths through /proc/self/fd.
     ProcPaths,
+
+    FileHandles,
 }
 
 impl FromStr for MigrationMode {
@@ -188,6 +190,7 @@ impl FromStr for MigrationMode {
         match s {
             "find-paths" => Ok(MigrationMode::FindPaths),
             "proc-paths" => Ok(MigrationMode::ProcPaths),
+            "file-handles" => Ok(MigrationMode::FileHandles),
 
             _ => Err("invalid migration-mode value"),
         }
@@ -466,7 +469,9 @@ impl PassthroughFs {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )?;
 
-        let mount_fds = if cfg.inode_file_handles == InodeFileHandlesMode::Never {
+        let mount_fds = if cfg.inode_file_handles == InodeFileHandlesMode::Never
+            && cfg.migration_mode != MigrationMode::FileHandles
+        {
             None
         } else {
             let mountinfo_fd = if let Some(fd) = cfg.proc_mountinfo_rawfd.take() {
