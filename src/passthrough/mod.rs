@@ -176,6 +176,9 @@ pub enum MigrationMode {
     /// guest, and transfer these paths to the destination.
     #[default]
     FindPaths,
+
+    /// Look up inodes' paths through /proc/self/fd.
+    ProcPaths,
 }
 
 impl FromStr for MigrationMode {
@@ -184,6 +187,7 @@ impl FromStr for MigrationMode {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "find-paths" => Ok(MigrationMode::FindPaths),
+            "proc-paths" => Ok(MigrationMode::ProcPaths),
 
             _ => Err("invalid migration-mode value"),
         }

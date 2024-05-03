@@ -897,6 +897,8 @@ struct Opt {
     /// - find-paths: Iterate through the shared directory (exhaustive search) to find paths for
     ///   all inodes indexed and opened by the guest, and transfer these paths to the destination.
     ///
+    /// - proc-paths: Look up paths by reading the symlinks in /proc/self/fd.
+    ///
     /// This parameter is ignored on the destination side.
     #[arg(long = "migration-mode", default_value = "find-paths")]
     migration_mode: MigrationMode,

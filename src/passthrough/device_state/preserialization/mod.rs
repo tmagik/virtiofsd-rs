@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub mod find_paths;
+pub mod proc_paths;
 
 /// Precursor to `serialized::Inode` that is constructed while serialization is being prepared, and
 /// will then be transformed into the latter at the time of serialization.  To be stored in the
@@ -61,6 +62,7 @@ pub(super) fn new_constructor<'a>(
 ) -> Box<dyn InodeMigrationInfoConstructor + 'a> {
     match fs.cfg.migration_mode {
         MigrationMode::FindPaths => Box::new(find_paths::Constructor::new(fs, cancel)),
+        MigrationMode::ProcPaths => Box::new(proc_paths::Constructor::new(fs, cancel)),
     }
 }
 
@@ -74,7 +76,7 @@ impl InodeMigrationInfo {
         file_or_handle: &FileOrHandle,
     ) -> io::Result<Self> {
         let location: InodeLocation = match fs_cfg.migration_mode {
-            MigrationMode::FindPaths => {
+            MigrationMode::FindPaths | MigrationMode::ProcPaths => {
                 find_paths::InodePath::new_cstr(parent_ref, filename)?.into()
             }
         };

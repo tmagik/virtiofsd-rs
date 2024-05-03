@@ -311,6 +311,17 @@ impl InodeStore {
         self.inner.read().unwrap().data.values().map(func).collect()
     }
 
+    /// Invoke `func()` on each inode.  The inode store is not locked when `func()` is called.
+    pub fn for_each<E, F: Fn(Arc<InodeData>) -> Result<(), E>>(&self, func: F) -> Result<(), E> {
+        // Clone all `Arc<InodeData>`s so the store is not locked during the loop
+        let values: Vec<Arc<InodeData>> =
+            self.inner.read().unwrap().data.values().cloned().collect();
+        for inode_data in values {
+            func(inode_data)?;
+        }
+        Ok(())
+    }
+
     /// Turn the weak reference `inode` into a strong one (increments its refcount)
     pub fn get_strong(&self, inode: Inode) -> io::Result<StrongInodeReference> {
         StrongInodeReference::new(inode, self)
