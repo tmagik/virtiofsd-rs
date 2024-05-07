@@ -212,13 +212,8 @@ impl InodeMigrationInfoConstructor for Constructor<'_> {
     /// Recurse from the root directory (the shared directory)
     fn execute(self: Box<Self>) -> io::Result<()> {
         if let Ok(root) = self.fs.inodes.get_strong(fuse::ROOT_ID) {
-            // Root node is special in that the destination gets no information on how to find it,
-            // because that is configured by the user
             let root_data = root.get();
-            let mig_info =
-                InodeMigrationInfo::new_internal(&self.fs.cfg, InodeLocation::RootNode, || {
-                    (&root_data.file_or_handle).try_into()
-                })?;
+            let mig_info = InodeMigrationInfo::new_root(&self.fs.cfg, &root_data.file_or_handle)?;
             *root_data.migration_info.lock().unwrap() = Some(mig_info);
 
             self.recurse_from(root)

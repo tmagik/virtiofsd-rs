@@ -81,6 +81,17 @@ impl InodeMigrationInfo {
         Self::new_internal(fs_cfg, location, || file_or_handle.try_into())
     }
 
+    /// Use this for the root node.  That node is special in that the destination gets no
+    /// information on how to find it, because that is configured by the user.
+    pub(in crate::passthrough) fn new_root(
+        fs_cfg: &passthrough::Config,
+        file_or_handle: &FileOrHandle,
+    ) -> io::Result<Self> {
+        Self::new_internal(fs_cfg, InodeLocation::RootNode, || {
+            file_or_handle.try_into()
+        })
+    }
+
     /// Internal `new` function that takes the actually constituting elements of the struct
     fn new_internal<L: Into<InodeLocation>, F: FnOnce() -> io::Result<SerializableFileHandle>>(
         fs_cfg: &passthrough::Config,
