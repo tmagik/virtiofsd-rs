@@ -63,7 +63,7 @@ pub(super) fn new_constructor<'a>(
     cancel: Arc<AtomicBool>,
 ) -> Box<dyn InodeMigrationInfoConstructor + 'a> {
     match fs.cfg.migration_mode {
-        MigrationMode::FindPaths => Box::new(find_paths::PathReconstructor::new(fs, cancel)),
+        MigrationMode::FindPaths => Box::new(find_paths::Constructor::new(fs, cancel)),
     }
 }
 
