@@ -109,6 +109,13 @@ impl InodeMigrationInfo {
             file_handle,
         })
     }
+
+    pub fn for_each_strong_reference<F: FnMut(StrongInodeReference)>(self, mut f: F) {
+        match self.location {
+            InodeLocation::RootNode => (),
+            InodeLocation::Path { parent, .. } => f(parent),
+        }
+    }
 }
 
 impl HandleMigrationInfo {
