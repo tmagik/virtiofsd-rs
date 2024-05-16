@@ -45,6 +45,15 @@ pub(in crate::passthrough) enum HandleMigrationInfo {
     OpenInode { flags: i32 },
 }
 
+/// Constructs `InodeMigrationInfo` data for every inode in the inode store.  This may take a long
+/// time, and is the core part of our preserialization phase.
+/// Different implementations of this trait can create different variants of the
+/// `InodeMigrationInfo` enum.
+pub(super) trait InodeMigrationInfoConstructor {
+    /// Runs the constructor
+    fn execute(self) -> io::Result<()>;
+}
+
 impl InodeMigrationInfo {
     /// General function for public use that creates the correct `InodeLocation` variant based on
     /// the `migration_mode` setting

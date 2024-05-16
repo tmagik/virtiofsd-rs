@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{InodeLocation, InodeMigrationInfo};
+use super::{InodeLocation, InodeMigrationInfo, InodeMigrationInfoConstructor};
 use crate::filesystem::DirectoryIterator;
 use crate::fuse;
 use crate::passthrough::file_handle::FileHandle;
@@ -32,15 +32,6 @@ pub(in crate::passthrough::device_state) struct PathReconstructor<'a> {
     fs: &'a PassthroughFs,
     /// Set to true when we are supposed to cancel
     cancel: Arc<AtomicBool>,
-}
-
-/// Constructs `InodeMigrationInfo` data for every inode in the inode store.  This may take a long
-/// time, and is the core part of our preserialization phase.
-/// Different implementations of this trait can create different variants of the
-/// `InodeMigrationInfo` enum.
-pub(in crate::passthrough::device_state) trait InodeMigrationInfoConstructor {
-    /// Runs the constructor
-    fn execute(self) -> io::Result<()>;
 }
 
 impl InodePath {
