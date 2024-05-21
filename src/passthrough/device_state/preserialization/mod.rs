@@ -4,14 +4,14 @@
 
 use crate::passthrough::file_handle::{FileOrHandle, SerializableFileHandle};
 use crate::passthrough::inode_store::StrongInodeReference;
-use crate::passthrough::{self, MigrationMode};
+use crate::passthrough::{self, MigrationMode, PassthroughFs};
 use std::convert::TryInto;
 use std::ffi::CStr;
 use std::io;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 pub mod find_paths;
-
-pub(in crate::passthrough) use find_paths::*;
 
 /// Precursor to `serialized::Inode` that is constructed while serialization is being prepared, and
 /// will then be transformed into the latter at the time of serialization.  To be stored in the
@@ -54,7 +54,17 @@ pub(super) trait InodeMigrationInfoConstructor {
     /// best-effort operation.  We can leave any and even all inodes’ migration info empty, then
     /// serialize them as invalid inodes, and let the destination decide what to do based on its
     /// --migration-on-error setting.
-    fn execute(self);
+    fn execute(self: Box<Self>);
+}
+
+/// Creates the `InodeMigrationInfoConstructor` that matches `fs.cfg.migration_mode`
+pub(super) fn new_constructor<'a>(
+    fs: &'a PassthroughFs,
+    cancel: Arc<AtomicBool>,
+) -> Box<dyn InodeMigrationInfoConstructor + 'a> {
+    match fs.cfg.migration_mode {
+        MigrationMode::FindPaths => Box::new(find_paths::PathReconstructor::new(fs, cancel)),
+    }
 }
 
 impl InodeMigrationInfo {
