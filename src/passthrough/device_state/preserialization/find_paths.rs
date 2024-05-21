@@ -27,7 +27,7 @@ pub(in crate::passthrough) struct InodePath {
 
 /// Stores state for constructing serializable data for inodes using the `InodeMigrationInfo::Path`
 /// variant, in order to prepare for migration.
-pub(in crate::passthrough::device_state) struct PathReconstructor<'a> {
+pub(super) struct PathReconstructor<'a> {
     /// Reference to the filesystem for which to reconstruct inodes' paths.
     fs: &'a PassthroughFs,
     /// Set to true when we are supposed to cancel
@@ -66,7 +66,7 @@ impl From<InodePath> for InodeLocation {
 /// directory), matching up all inodes it finds with our inode store, and thus finds the parent
 /// directory node and filename for every such inode.
 impl<'a> PathReconstructor<'a> {
-    pub fn new(fs: &'a PassthroughFs, cancel: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(fs: &'a PassthroughFs, cancel: Arc<AtomicBool>) -> Self {
         PathReconstructor { fs, cancel }
     }
 
@@ -210,7 +210,7 @@ impl<'a> PathReconstructor<'a> {
 
 impl InodeMigrationInfoConstructor for PathReconstructor<'_> {
     /// Recurse from the root directory (the shared directory)
-    fn execute(self) -> io::Result<()> {
+    fn execute(self: Box<Self>) -> io::Result<()> {
         if let Ok(root) = self.fs.inodes.get_strong(fuse::ROOT_ID) {
             // Root node is special in that the destination gets no information on how to find it,
             // because that is configured by the user
