@@ -109,6 +109,19 @@ impl InodeMigrationInfo {
             file_handle,
         })
     }
+
+    /// Return `true` if this migration info contains a path (that would need to be
+    /// updated/invalidated along with the associated inode’s path)
+    pub fn has_path(&self) -> bool {
+        // Use `match` instead of `matches!()` so we don’t forget any
+        match &self.location {
+            InodeLocation::RootNode => false,
+            InodeLocation::Path {
+                parent: _,
+                filename: _,
+            } => true,
+        }
+    }
 }
 
 impl HandleMigrationInfo {
