@@ -23,6 +23,7 @@ use crate::passthrough::inode_store::{
 };
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
+use crate::util::other_io_error;
 use crate::{fuse, oslib};
 use file_handle::{FileHandle, FileOrHandle, OpenableFileHandle};
 use mount_fd::{MPRError, MountFds};
@@ -35,6 +36,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -942,8 +944,12 @@ impl PassthroughFs {
         let data = self.inodes.get(parent).ok_or_else(ebadf)?;
         let parent_file = data.get_file()?;
 
+        let invalidated_inode = self.before_invalidating_path(&data, name);
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::unlinkat(parent_file.as_raw_fd(), name.as_ptr(), flags) };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(invalidated_inode, &data, name, "Unlinked");
+        }
         if res == 0 {
             Ok(())
         } else {
@@ -1233,6 +1239,117 @@ impl PassthroughFs {
 
         Ok(())
     }
+
+    /// When an inode's path is invalidated (while preparing for migration), e.g. because it is
+    /// unlinked or overwritten by a different inode, its migration info must too be invalidated so
+    /// we do not transmit a wrong path to the destination.
+    /// This invalidation must be done *after* the operation in question has been done, or we’d
+    /// have a TOCTTOU problem: We’d invalidate the data, but the preserialization running in the
+    /// background finds the still-existing inode and sets its inode migration to point to its
+    /// current path, and then the operation is executed, invalidating that path.
+    /// Therefore, this function must be called before the operation, and `after_unlinking_inode()`
+    /// must be called afterwards (if this function returned `Some(_)`).
+    fn before_invalidating_path(
+        &self,
+        parent: &InodeData,
+        filename: &CStr,
+    ) -> Option<StrongInodeReference> {
+        if !self.track_migration_info.load(Ordering::Relaxed) {
+            // Not preparing for migration?  Nothing to do.
+            return None;
+        }
+
+        self.try_lookup(parent, filename).ok().flatten()
+    }
+
+    /// Counterpart to `before_invalidating_path()`; must be called after the path-invalidating
+    /// operation.  If the inode’s migration info contains any path data, it is invalidated, and we
+    /// try to refresh it from /proc/self/fd: It’s possible that the operation failed (and so the
+    /// original path is still intact), or that the inode has another hard link left that the
+    /// kernel knows about (unlikely, but worth a try).
+    /// `inode` is the reference returned by `before_invalidating_path()`, `old_parent` and
+    /// `old_filename` are used solely to generate a human-readable warning, as is `operation`,
+    /// which is a capitalized simple past verb form describing the operation (e.g. "Overwrote").
+    fn after_invalidating_path(
+        &self,
+        inode: StrongInodeReference,
+        old_parent: &InodeData,
+        old_filename: &CStr,
+        operation: &str,
+    ) {
+        {
+            let mut migration_info_locked = inode.get().migration_info.lock().unwrap();
+            let Some(migration_info) = migration_info_locked.take() else {
+                // No migration info?  Nothing to do then.
+                return;
+            };
+            if !migration_info.has_path() {
+                // No path in the migration info?  Nothing to invalidate then.
+                *migration_info_locked = Some(migration_info);
+                return;
+            }
+        }
+
+        let old_path = if let Ok(p) = old_parent.get_path(&self.proc_self_fd) {
+            format!("{}/{}", p.to_string_lossy(), old_filename.to_string_lossy())
+        } else {
+            format!(".../{}", old_filename.to_string_lossy())
+        };
+        match self.after_invalidating_path_refresh(inode) {
+            Ok(new_path) => info!("{operation} {old_path}, but found under {new_path}"),
+            Err(err) => warn!(
+                "{operation} {old_path}, failed to get new path ({err}); will be unable to migrate \
+                this inode"
+            ),
+        }
+    }
+
+    /// Function used internally by `after_invalidating_path()`: Try to find a new path to the
+    /// given inode, and update all necessary inode migration infos.  Return the found path just so
+    /// we can print it to the user as information.
+    fn after_invalidating_path_refresh(&self, inode: StrongInodeReference) -> io::Result<String> {
+        let path_cstr = inode.get().get_path(&self.proc_self_fd)?;
+        let path_utf8 = path_cstr.to_str().map_err(other_io_error)?;
+        let path = Path::new(path_utf8);
+
+        let mut parent = self.inodes.get_strong(fuse::ROOT_ID)?;
+        for element in path {
+            // Both `unwrap()`s must succeed: We know the path is UTF-8, and we know it does not
+            // contain internal NULs (because it used to be a CString before)
+            let element_cstr = CString::new(element.to_str().unwrap()).unwrap();
+            // Automatically sets the inode migration data on this inode
+            let entry = self.do_lookup(parent.get().inode, &element_cstr)?;
+
+            // `entry.inode` is effectively a strong reference, so this must succeed
+            let entry_data = self.inodes.get(entry.inode).unwrap();
+            // Safe: Turns `entry.inode` back into a typed strong reference
+            let entry_inode =
+                unsafe { StrongInodeReference::new_no_increment(entry_data, &self.inodes) };
+
+            {
+                let entry_data = entry_inode.get();
+                let mut mig_info = entry_data.migration_info.lock().unwrap();
+                if mig_info.is_none() {
+                    *mig_info = Some(InodeMigrationInfo::new(
+                        &self.cfg,
+                        parent,
+                        &element_cstr,
+                        &entry_data.file_or_handle,
+                    )?);
+                }
+            }
+
+            parent = entry_inode;
+        }
+
+        if parent.get().inode != inode.get().inode {
+            return Err(other_io_error(format!(
+                "Inode not found under path reported by /proc/self/fd ({path:?})"
+            )));
+        }
+
+        Ok(path_utf8.to_string())
+    }
 }
 
 impl FileSystem for PassthroughFs {
@@ -1372,6 +1489,7 @@ impl FileSystem for PassthroughFs {
         let data = self.inodes.get(parent).ok_or_else(ebadf)?;
         let parent_file = data.get_file()?;
 
+        let invalidated_inode = self.before_invalidating_path(&data, name);
         let res = {
             let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
                 .supplementary_gid(
@@ -1387,6 +1505,9 @@ impl FileSystem for PassthroughFs {
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe { libc::mkdirat(parent_file.as_raw_fd(), name.as_ptr(), mode) }
         };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(invalidated_inode, &data, name, "Overwrote (via mkdir)");
+        }
         if res < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1809,6 +1930,7 @@ impl FileSystem for PassthroughFs {
         let old_file = old_inode.get_file()?;
         let new_file = new_inode.get_file()?;
 
+        let invalidated_inode = self.before_invalidating_path(&new_inode, newname);
         // Safe because this doesn't modify any memory and we check the return value.
         // TODO: Switch to libc::renameat2 once https://github.com/rust-lang/libc/pull/1508 lands
         // and we have glibc 2.28.
@@ -1822,6 +1944,14 @@ impl FileSystem for PassthroughFs {
                 flags,
             )
         };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(
+                invalidated_inode,
+                &new_inode,
+                newname,
+                "Overwrote (via rename)",
+            );
+        }
         if res != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1849,6 +1979,7 @@ impl FileSystem for PassthroughFs {
         let data = self.inodes.get(parent).ok_or_else(ebadf)?;
         let parent_file = data.get_file()?;
 
+        let invalidated_inode = self.before_invalidating_path(&data, name);
         let res = {
             let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
                 .supplementary_gid(
@@ -1871,6 +2002,9 @@ impl FileSystem for PassthroughFs {
                 )
             }
         };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(invalidated_inode, &data, name, "Overwrote (via mknod)");
+        }
 
         if res < 0 {
             return Err(io::Error::last_os_error());
@@ -1904,6 +2038,7 @@ impl FileSystem for PassthroughFs {
         let procname = CString::new(format!("{}", inode_file.as_raw_fd()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+        let invalidated_inode = self.before_invalidating_path(&new_inode, newname);
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe {
             libc::linkat(
@@ -1914,6 +2049,14 @@ impl FileSystem for PassthroughFs {
                 libc::AT_SYMLINK_FOLLOW,
             )
         };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(
+                invalidated_inode,
+                &new_inode,
+                newname,
+                "Overwrote (via link)",
+            );
+        }
         if res == 0 {
             self.do_lookup(newparent, newname)
         } else {
@@ -1932,6 +2075,7 @@ impl FileSystem for PassthroughFs {
         let data = self.inodes.get(parent).ok_or_else(ebadf)?;
         let parent_file = data.get_file()?;
 
+        let invalidated_inode = self.before_invalidating_path(&data, name);
         let res = {
             let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
                 .supplementary_gid(
@@ -1943,6 +2087,9 @@ impl FileSystem for PassthroughFs {
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe { libc::symlinkat(linkname.as_ptr(), parent_file.as_raw_fd(), name.as_ptr()) }
         };
+        if let Some(invalidated_inode) = invalidated_inode {
+            self.after_invalidating_path(invalidated_inode, &data, name, "Overwrote (via symlink)");
+        }
 
         if res < 0 {
             return Err(io::Error::last_os_error());
