@@ -193,7 +193,7 @@ impl InodeStoreInner {
             self.by_ids.remove(&data.ids);
             if let Some(mig_info) = data.migration_info.lock().unwrap().take() {
                 match mig_info.location {
-                    InodeLocation::RootNode => (),
+                    InodeLocation::RootNode | InodeLocation::Lost => (),
                     InodeLocation::Path { parent, .. } => parent.drop_unlocked(self),
                 }
             }
@@ -213,7 +213,7 @@ impl InodeStoreInner {
         for inode in self.data.values() {
             if let Some(mig_info) = inode.migration_info.lock().unwrap().take() {
                 match mig_info.location {
-                    InodeLocation::RootNode => (),
+                    InodeLocation::RootNode | InodeLocation::Lost => (),
                     InodeLocation::Path { parent, .. } => strong_references.push(parent),
                 }
             }

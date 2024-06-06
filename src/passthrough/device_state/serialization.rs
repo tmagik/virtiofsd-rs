@@ -16,7 +16,7 @@ use crate::passthrough::stat::statx;
 use crate::passthrough::util::relative_path;
 use crate::passthrough::{Handle, HandleData, PassthroughFs};
 use crate::util::{other_io_error, ResultErrorContext};
-use std::convert::TryFrom;
+use std::convert::{TryFrom, TryInto};
 use std::ffi::CString;
 use std::io;
 use std::sync::atomic::Ordering;
@@ -114,7 +114,25 @@ impl InodeData {
         // them, so we should not know where to find them), but if we do, there must be a reason
         // for it, so we might as well forward it to our destination.
 
-        let migration_info_locked = self.migration_info.lock().unwrap();
+        let mut migration_info_locked = self.migration_info.lock().unwrap();
+        if migration_info_locked.is_none() && fs.cfg.migration_confirm_paths {
+            // With --migration-confirm-paths, we still have a chance of finding a path for inodes
+            // that don’t have migration info attached.  Mark it down as Lost, so that
+            // `InodeMigrationInfo::as_serialized` can get that chance.
+
+            *migration_info_locked = Some(InodeMigrationInfo {
+                location: preserialization::InodeLocation::Lost,
+                file_handle: if fs.cfg.migration_verify_handles {
+                    Some(
+                        (&self.file_or_handle)
+                            .try_into()
+                            .err_context(|| "Failed to get inode's file handle")?,
+                    )
+                } else {
+                    None
+                },
+            });
+        }
         let migration_info = migration_info_locked
             .as_ref()
             .ok_or_else(|| other_io_error("Failed to reconstruct inode location"))?;
@@ -173,14 +191,7 @@ impl InodeMigrationInfo {
                             "Lost inode {} (former location: {}): {}; looking it up through /proc/self/fd",
                             inode_data.inode, filename, err
                         );
-                        // Inode is gone (or replaced), look for it in /proc/self/fd
-                        let path_in_shared_dir = self
-                            .path_from_proc_self_fd(inode_data, fs, shared_dir, shared_dir_path)
-                            .err_context(|| "Failed to get path from /proc/self/fd".to_string())?;
-                        info!("Found inode {}: {}", inode_data.inode, path_in_shared_dir);
-                        return Ok(serialized::InodeLocation::FullPath {
-                            filename: path_in_shared_dir,
-                        });
+                        return self.serialize_lost(inode_data, fs, shared_dir, shared_dir_path);
                     }
                 }
 
@@ -193,6 +204,35 @@ impl InodeMigrationInfo {
 
                 serialized::InodeLocation::Path { parent, filename }
             }
+
+            preserialization::InodeLocation::Lost => {
+                if fs.cfg.migration_confirm_paths {
+                    let id = inode_data.inode;
+                    warn!("Looking up lost inode {id} through /proc/self/fd");
+                    self.serialize_lost(inode_data, fs, shared_dir, shared_dir_path)?
+                } else {
+                    serialized::InodeLocation::Invalid
+                }
+            }
+        })
+    }
+
+    /// When using --migration-confirm-paths, look up lost inodes (ones for which we have found no
+    /// migration info) in /proc/self/fd, trying to find a serializable path this way
+    fn serialize_lost(
+        &self,
+        inode_data: &InodeData,
+        fs: &PassthroughFs,
+        shared_dir: &InodeData,
+        shared_dir_path: &io::Result<CString>,
+    ) -> io::Result<serialized::InodeLocation> {
+        // Inode is gone (or replaced), look for it in /proc/self/fd
+        let path_in_shared_dir = self
+            .path_from_proc_self_fd(inode_data, fs, shared_dir, shared_dir_path)
+            .err_context(|| "Failed to get path from /proc/self/fd".to_string())?;
+        info!("Found inode {}: {}", inode_data.inode, path_in_shared_dir);
+        Ok(serialized::InodeLocation::FullPath {
+            filename: path_in_shared_dir,
         })
     }
 

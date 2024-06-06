@@ -42,6 +42,10 @@ pub(in crate::passthrough) enum InodeLocation {
         parent: StrongInodeReference,
         filename: String,
     },
+
+    /// Same effect as `None` in `InodeData.migration_info`: Unknown location, serialize as invalid
+    /// node, or try last-ditch effort when --migration-confirm-paths is used
+    Lost,
 }
 
 /// Precursor to `SerializableHandleRepresentation` that is constructed while serialization is
@@ -115,7 +119,7 @@ impl InodeMigrationInfo {
     pub fn has_path(&self) -> bool {
         // Use `match` instead of `matches!()` so we don’t forget any
         match &self.location {
-            InodeLocation::RootNode => false,
+            InodeLocation::RootNode | InodeLocation::Lost => false,
             InodeLocation::Path {
                 parent: _,
                 filename: _,
