@@ -330,7 +330,7 @@ Alternatively, you can simply map your own GID to a single GID in the namespace:
 For example, --gid-map=:0:1000:1: would map GID 1000 to root’s GID in the namespace (and thus the guest).
 
 ```shell
---migration-mode=<find-paths>
+--migration-mode=<find-paths|proc-paths>
 ```
 Defines how to perform migration, i.e. how to represent the internal state to the destination
 instance, and how to obtain that representation.  Note that (when using QEMU) **QEMU version 8.2**
@@ -348,6 +348,12 @@ determined with this switch:
   vulnerable to third parties changing metadata in the shared directory while migration is ongoing
   (e.g. renaming, unlinking, removing permissions), which can potentially lead to data loss and/or
   corruption.
+
+- **proc-paths**: Look up paths by reading the symlinks in /proc/self/fd instead of iterating
+  through the shared directory, but otherwise the same as **find-paths**.  It is not as expensive in
+  terms of I/O, but may not work when the kernel is unable to track any file descriptor’s path for
+  any reason – though we cannot predict such cases (using `--inode-file-handles` may make it more
+  likely).
 
 This parameter is ignored on the destination side of migration.
 

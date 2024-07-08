@@ -9,7 +9,7 @@
  *   proc-paths migration mode would; this is used by --migration-confirm-paths, as well as an
  *   implicit double-check step after any path-based preserialization phase
  */
-use super::InodeMigrationInfo;
+use super::{InodeMigrationInfo, InodeMigrationInfoConstructor};
 use crate::fuse;
 use crate::passthrough::inode_store::{InodeData, StrongInodeReference};
 use crate::passthrough::util::relative_path;
@@ -36,6 +36,12 @@ struct Walker<'a> {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+/// Construct paths for --migration-mode=proc-paths: Give all inodes that don’t have a migration
+/// info set a path from /proc/self/fd.
+pub(super) struct Constructor<'a> {
+    walker: Walker<'a>,
+}
+
 /// A check that the user has requested via --migration-confirm-paths.  Give all inodes that
 /// either don’t have a migration info set, or where it is found to be incorrect, a path from
 /// /proc/self/fd.  Furthermore, given the user has specifically requested this check run,
@@ -56,8 +62,26 @@ pub(in crate::passthrough::device_state) struct ImplicitPathCheck<'a> {
 }
 
 pub(in crate::passthrough::device_state) enum Mode {
+    Constructor,
     ConfirmPaths,
     ImplicitPathCheck,
+}
+
+impl<'a> Constructor<'a> {
+    pub fn new(fs: &'a PassthroughFs, cancel: Arc<AtomicBool>) -> Self {
+        Constructor {
+            walker: Walker::new(fs, Mode::Constructor, Some(cancel)),
+        }
+    }
+}
+
+impl InodeMigrationInfoConstructor for Constructor<'_> {
+    fn execute(self: Box<Self>) {
+        // Ideally, this should not return errors in this mode
+        if let Err(err) = self.walker.run() {
+            warn!("Failed to construct inode paths: {err}; may be unable to migrate");
+        }
+    }
 }
 
 impl<'a> ConfirmPaths<'a> {
@@ -125,7 +149,14 @@ impl<'a> Walker<'a> {
             {
                 error!("Inode {}: {}", inode_data.inode, err);
             } else if let Some(new_info) = inode_data.migration_info.lock().unwrap().as_ref() {
-                info!("Found inode {}: {}", inode_data.inode, new_info.location);
+                match self.mode {
+                    // In proc-paths mode, finding inodes is not worth a notification
+                    Mode::Constructor => (),
+                    // In check modes, it is
+                    Mode::ConfirmPaths | Mode::ImplicitPathCheck => {
+                        info!("Found inode {}: {}", inode_data.inode, new_info.location)
+                    }
+                }
             }
         }
 
@@ -138,12 +169,15 @@ impl<'a> Walker<'a> {
     fn should_update_inode(&self, inode_data: &InodeData) -> bool {
         let mut migration_info_locked = inode_data.migration_info.lock().unwrap();
         match (&self.mode, migration_info_locked.as_ref()) {
-            // Do not touch inodes without migration info in the implicit/lax check mode
-            (Mode::ImplicitPathCheck, None) => false,
+            // Do not touch inodes:
+            // - Without migration info in the implicit/lax check mode
+            // - When we are supposed to collect migration info, not check/update it, i.e. in
+            //   the proc-paths constructor, and the inode already has migration info
+            (Mode::ImplicitPathCheck, None) | (Mode::Constructor, Some(_)) => false,
 
-            // In the explicit check mode, give migration info to those inodes that don’t already
-            // have it
-            (Mode::ConfirmPaths, None) => true,
+            // In both the explicit check mode and the proc-paths constructor, give migration info
+            // to those inodes that don’t already have it
+            (Mode::ConfirmPaths, None) | (Mode::Constructor, None) => true,
 
             // In both check modes, when there is pre-existing migration info, we have to check its
             // path; update those we find to be incorrect
