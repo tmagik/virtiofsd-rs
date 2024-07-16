@@ -23,6 +23,7 @@ use crate::passthrough::inode_store::{
 };
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
+use crate::soft_idmap::{HostGid, HostUid, Id};
 use crate::{fuse, oslib};
 use file_handle::{FileHandle, FileOrHandle, OpenableFileHandle};
 use mount_fd::{MPRError, MountFds};
@@ -2051,19 +2052,22 @@ impl FileSystem for PassthroughFs {
             return Ok(());
         }
 
+        let st_uid = HostUid::from(st.st_uid);
+        let st_gid = HostGid::from(st.st_gid);
+
         if (mode & libc::R_OK) != 0
-            && ctx.uid != 0
-            && (st.st_uid != ctx.uid || st.st_mode & 0o400 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o040 == 0)
+            && !ctx.uid.is_root()
+            && (st_uid != ctx.uid || st.st_mode & 0o400 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o040 == 0)
             && st.st_mode & 0o004 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
         }
 
         if (mode & libc::W_OK) != 0
-            && ctx.uid != 0
-            && (st.st_uid != ctx.uid || st.st_mode & 0o200 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o020 == 0)
+            && !ctx.uid.is_root()
+            && (st_uid != ctx.uid || st.st_mode & 0o200 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o020 == 0)
             && st.st_mode & 0o002 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -2072,9 +2076,9 @@ impl FileSystem for PassthroughFs {
         // root can only execute something if it is executable by one of the owner, the group, or
         // everyone.
         if (mode & libc::X_OK) != 0
-            && (ctx.uid != 0 || st.st_mode & 0o111 == 0)
-            && (st.st_uid != ctx.uid || st.st_mode & 0o100 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o010 == 0)
+            && (!ctx.uid.is_root() || st.st_mode & 0o111 == 0)
+            && (st_uid != ctx.uid || st.st_mode & 0o100 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o010 == 0)
             && st.st_mode & 0o001 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));

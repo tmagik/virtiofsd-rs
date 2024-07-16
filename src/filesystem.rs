@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{io, mem};
 
+use crate::soft_idmap::{GuestId, HostGid, HostUid};
 use crate::{fuse, oslib};
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
@@ -332,10 +333,10 @@ impl<'a, W: ZeroCopyWriter> ZeroCopyWriter for &'a mut W {
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
     /// The user ID of the calling process.
-    pub uid: libc::uid_t,
+    pub uid: HostUid,
 
     /// The group ID of the calling process.
-    pub gid: libc::gid_t,
+    pub gid: HostGid,
 
     /// The thread group ID of the calling process.
     pub pid: libc::pid_t,
@@ -344,8 +345,8 @@ pub struct Context {
 impl From<fuse::InHeader> for Context {
     fn from(source: fuse::InHeader) -> Self {
         Context {
-            uid: source.uid,
-            gid: source.gid,
+            uid: source.uid.id_mapped(),
+            gid: source.gid.id_mapped(),
             pid: source.pid as i32,
         }
     }
@@ -355,7 +356,7 @@ impl From<fuse::InHeader> for Context {
 #[derive(Clone, Default, Debug)]
 pub struct Extensions {
     pub secctx: Option<SecContext>,
-    pub sup_gid: Option<u32>,
+    pub sup_gid: Option<HostGid>,
 }
 
 /// Additional security context associated with requests.

@@ -10,6 +10,7 @@ use crate::filesystem::{
 };
 use crate::fuse::*;
 use crate::passthrough::util::einval;
+use crate::soft_idmap::{GuestGid, GuestId};
 use crate::{oslib, Error, Result};
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
@@ -1639,7 +1640,8 @@ impl<F: FileSystem + Sync> Server<F> {
                         return Err(Error::DecodeMessage(einval()));
                     }
 
-                    extensions.sup_gid = parse_sup_groups(current_extension_bytes)?.into();
+                    let guest_sup_gid = parse_sup_groups(current_extension_bytes)?;
+                    extensions.sup_gid = Some(guest_sup_gid.id_mapped());
                     debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
                 }
             }
@@ -1819,7 +1821,7 @@ fn parse_security_context(nr_secctx: u32, data: &[u8]) -> Result<Option<SecConte
     Ok(Some(fuse_secctx))
 }
 
-fn parse_sup_groups(data: &[u8]) -> Result<u32> {
+fn parse_sup_groups(data: &[u8]) -> Result<GuestGid> {
     let (group_header, group_id_bytes) = take_object::<SuppGroups>(data)?;
 
     // The FUSE extension allows sending several group IDs, but currently the guest
@@ -1829,5 +1831,5 @@ fn parse_sup_groups(data: &[u8]) -> Result<u32> {
     }
 
     let (gid, _) = take_object::<u32>(group_id_bytes)?;
-    Ok(gid)
+    Ok(gid.into())
 }

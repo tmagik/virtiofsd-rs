@@ -6,6 +6,7 @@ use std::convert::TryFrom;
 use std::mem;
 
 use crate::macros::enum_value;
+use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostId, HostUid, Id};
 use bitflags::bitflags;
 use vm_memory::ByteValued;
 
@@ -588,8 +589,8 @@ pub struct Attr {
     pub ctimensec: u32,
     pub mode: u32,
     pub nlink: u32,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub rdev: u32,
     pub blksize: u32,
     pub flags: u32,
@@ -616,8 +617,8 @@ impl Attr {
             ctimensec: st.st_ctime_nsec as u32,
             mode: st.st_mode,
             nlink: st.st_nlink as u32,
-            uid: st.st_uid,
-            gid: st.st_gid,
+            uid: HostUid::from(st.st_uid).id_mapped(),
+            gid: HostGid::from(st.st_gid).id_mapped(),
             rdev: st.st_rdev as u32,
             blksize: st.st_blksize as u32,
             flags,
@@ -846,8 +847,8 @@ pub struct SetattrIn {
     pub ctimensec: u32,
     pub mode: u32,
     pub unused4: u32,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub unused5: u32,
 }
 unsafe impl ByteValued for SetattrIn {}
@@ -856,8 +857,8 @@ impl From<SetattrIn> for libc::stat64 {
     fn from(sai: SetattrIn) -> libc::stat64 {
         let mut out: libc::stat64 = unsafe { mem::zeroed() };
         out.st_mode = sai.mode;
-        out.st_uid = sai.uid;
-        out.st_gid = sai.gid;
+        out.st_uid = sai.uid.id_mapped().unwrap();
+        out.st_gid = sai.gid.id_mapped().unwrap();
         out.st_size = sai.size as i64;
         out.st_atime = sai.atime as i64;
         out.st_mtime = sai.mtime as i64;
@@ -1159,8 +1160,8 @@ pub struct InHeader {
     pub opcode: u32,
     pub unique: u64,
     pub nodeid: u64,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub pid: u32,
     pub total_extlen: u16, // length of extensions in 8-byte units
     pub padding: u16,
@@ -1412,7 +1413,7 @@ unsafe impl ByteValued for SecctxHeader {}
 #[derive(Debug, Default, Copy, Clone)]
 pub struct SuppGroups {
     pub nr_groups: u32,
-    // uint32_t	groups[];
+    // groups: [GuestGid];
 }
 
 unsafe impl ByteValued for SuppGroups {}
