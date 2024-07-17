@@ -329,7 +329,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let valid = SetattrValid::from_bits_truncate(setattr_in.valid);
 
-        let st: libc::stat64 = setattr_in.into();
+        let st = setattr_in.into_stat64(&self.fs);
 
         match self.fs.setattr(
             Context::from_fuse(in_header, &self.fs),

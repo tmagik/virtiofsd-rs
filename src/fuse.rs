@@ -7,7 +7,7 @@ use std::mem;
 
 use crate::filesystem::FileSystem;
 use crate::macros::enum_value;
-use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostUid, Id};
+use crate::soft_idmap::{GuestGid, GuestUid, HostGid, HostUid, Id};
 use bitflags::bitflags;
 use vm_memory::ByteValued;
 
@@ -852,19 +852,19 @@ pub struct SetattrIn {
 }
 unsafe impl ByteValued for SetattrIn {}
 
-impl From<SetattrIn> for libc::stat64 {
-    fn from(sai: SetattrIn) -> libc::stat64 {
+impl SetattrIn {
+    pub fn into_stat64<F: FileSystem>(self, fs: &F) -> libc::stat64 {
         let mut out: libc::stat64 = unsafe { mem::zeroed() };
-        out.st_mode = sai.mode;
-        out.st_uid = sai.uid.id_mapped().unwrap();
-        out.st_gid = sai.gid.id_mapped().unwrap();
-        out.st_size = sai.size as i64;
-        out.st_atime = sai.atime as i64;
-        out.st_mtime = sai.mtime as i64;
-        out.st_ctime = sai.ctime as i64;
-        out.st_atime_nsec = sai.atimensec.into();
-        out.st_mtime_nsec = sai.mtimensec.into();
-        out.st_ctime_nsec = sai.ctimensec.into();
+        out.st_mode = self.mode;
+        out.st_uid = fs.map_guest_uid(self.uid).unwrap();
+        out.st_gid = fs.map_guest_gid(self.gid).unwrap();
+        out.st_size = self.size as i64;
+        out.st_atime = self.atime as i64;
+        out.st_mtime = self.mtime as i64;
+        out.st_ctime = self.ctime as i64;
+        out.st_atime_nsec = self.atimensec.into();
+        out.st_mtime_nsec = self.mtimensec.into();
+        out.st_ctime_nsec = self.ctimensec.into();
 
         out
     }
