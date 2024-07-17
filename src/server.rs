@@ -183,7 +183,7 @@ impl<F: FileSystem + Sync> Server<F> {
             } = r.read_obj().map_err(Error::DecodeMessage)?;
 
             match self.fs.setupmapping(
-                Context::from(in_header),
+                Context::from_fuse(in_header, &self.fs),
                 in_header.nodeid.into(),
                 fh.into(),
                 foffset,
@@ -240,7 +240,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
             match self
                 .fs
-                .removemapping(Context::from(in_header), requests, req)
+                .removemapping(Context::from_fuse(in_header, &self.fs), requests, req)
             {
                 Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
                 Err(e) => reply_error(e, in_header.unique, w),
@@ -265,10 +265,11 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(buf.as_ref())?;
 
-        match self
-            .fs
-            .lookup(Context::from(in_header), in_header.nodeid.into(), name)
-        {
+        match self.fs.lookup(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            name,
+        ) {
             Ok(entry) => {
                 let out = EntryOut::from(entry);
 
@@ -281,8 +282,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        self.fs
-            .forget(Context::from(in_header), in_header.nodeid.into(), nlookup);
+        self.fs.forget(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            nlookup,
+        );
 
         // There is no reply for forget messages.
         Ok(0)
@@ -297,10 +301,11 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        match self
-            .fs
-            .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
-        {
+        match self.fs.getattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            handle,
+        ) {
             Ok((st, timeout)) => {
                 let out = AttrOut {
                     attr_valid: timeout.as_secs(),
@@ -328,7 +333,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let st: libc::stat64 = setattr_in.into();
 
         match self.fs.setattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             st,
             handle,
@@ -348,10 +353,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn readlink(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .readlink(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.readlink(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(linkname) => {
                 // We need to disambiguate the option type here even though it is `None`.
                 reply_ok(None::<u8>, Some(&linkname), in_header.unique, w)
@@ -381,7 +386,7 @@ impl<F: FileSystem + Sync> Server<F> {
             self.get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
         match self.fs.symlink(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             bytes_to_cstr(linkname)?,
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
@@ -416,7 +421,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mknod(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -451,7 +456,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mkdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -476,7 +481,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.unlink(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
         ) {
@@ -494,7 +499,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.rmdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
         ) {
@@ -530,7 +535,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let (oldname, newname) = buf.split_at(split_pos);
 
         match self.fs.rename(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(oldname)?,
             newdir.into(),
@@ -569,7 +574,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.link(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             oldnodeid.into(),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
@@ -591,7 +596,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
         match self.fs.open(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             kill_priv,
             flags,
@@ -630,7 +635,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let data_writer = ZcWriter(w.split_at(size_of::<OutHeader>()).unwrap());
 
         match self.fs.read(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             data_writer,
@@ -679,7 +684,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let data_reader = ZcReader(r);
 
         match self.fs.write(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             data_reader,
@@ -703,10 +708,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn statfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .statfs(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.statfs(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -729,7 +734,7 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         match self.fs.release(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             flags,
             fh.into(),
@@ -749,7 +754,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let datasync = fsync_flags & 0x1 != 0;
 
         match self.fs.fsync(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
@@ -810,7 +815,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         match self.fs.setxattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             value,
@@ -842,7 +847,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         match self.fs.getxattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
             size,
@@ -871,10 +876,11 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        match self
-            .fs
-            .listxattr(Context::from(in_header), in_header.nodeid.into(), size)
-        {
+        match self.fs.listxattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            size,
+        ) {
             Ok(ListxattrReply::Names(val)) => reply_ok(None::<u8>, Some(&val), in_header.unique, w),
             Ok(ListxattrReply::Count(count)) => {
                 let out = GetxattrOut {
@@ -899,10 +905,11 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(&buf)?;
 
-        match self
-            .fs
-            .removexattr(Context::from(in_header), in_header.nodeid.into(), name)
-        {
+        match self.fs.removexattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            name,
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -912,7 +919,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let FlushIn { fh, lock_owner, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.flush(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             lock_owner,
@@ -1018,10 +1025,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn opendir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .opendir(Context::from(in_header), in_header.nodeid.into(), flags)
-        {
+        match self.fs.opendir(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            flags,
+        ) {
             Ok((handle, opts)) => {
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
@@ -1061,7 +1069,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let unique = in_header.unique;
         let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
         let result = match self.fs.readdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             size,
@@ -1123,8 +1131,11 @@ impl<F: FileSystem + Sync> Server<F> {
                 entry_timeout: Duration::from_secs(0),
             }
         } else {
-            self.fs
-                .lookup(Context::from(*in_header), parent, dir_entry.name)?
+            self.fs.lookup(
+                Context::from_fuse(*in_header, &self.fs),
+                parent,
+                dir_entry.name,
+            )?
         };
 
         Ok((dir_entry, entry))
@@ -1156,7 +1167,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let unique = in_header.unique;
         let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
         let result = match self.fs.readdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             size,
@@ -1179,7 +1190,11 @@ impl<F: FileSystem + Sync> Server<F> {
                             // that created the Entry or we will end up with mismatched lookup
                             // counts.
                             if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
+                                self.fs.forget(
+                                    Context::from_fuse(in_header, &self.fs),
+                                    inode.into(),
+                                    1,
+                                );
                             }
                             break;
                         }
@@ -1188,7 +1203,11 @@ impl<F: FileSystem + Sync> Server<F> {
                         }
                         Err(e) => {
                             if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
+                                self.fs.forget(
+                                    Context::from_fuse(in_header, &self.fs),
+                                    inode.into(),
+                                    1,
+                                );
                             }
 
                             if total_written == 0 {
@@ -1223,7 +1242,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let ReleaseIn { fh, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.releasedir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             flags,
             fh.into(),
@@ -1240,7 +1259,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let datasync = fsync_flags & 0x1 != 0;
 
         match self.fs.fsyncdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
@@ -1277,10 +1296,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn access(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .access(Context::from(in_header), in_header.nodeid.into(), mask)
-        {
+        match self.fs.access(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            mask,
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -1313,7 +1333,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
         match self.fs.create(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -1423,7 +1443,8 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        self.fs.batch_forget(Context::from(in_header), requests);
+        self.fs
+            .batch_forget(Context::from_fuse(in_header, &self.fs), requests);
 
         // No reply for forget messages.
         Ok(0)
@@ -1439,7 +1460,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.fallocate(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             mode,
@@ -1457,7 +1478,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.lseek(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             offset,
@@ -1485,7 +1506,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.copyfilerange(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh_in.into(),
             off_in,
@@ -1508,10 +1529,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn syncfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .syncfs(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.syncfs(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }

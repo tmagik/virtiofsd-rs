@@ -342,11 +342,11 @@ pub struct Context {
     pub pid: libc::pid_t,
 }
 
-impl From<fuse::InHeader> for Context {
-    fn from(source: fuse::InHeader) -> Self {
+impl Context {
+    pub fn from_fuse<F: FileSystem>(source: fuse::InHeader, fs: &F) -> Self {
         Context {
-            uid: source.uid.id_mapped(),
-            gid: source.gid.id_mapped(),
+            uid: fs.map_guest_uid(source.uid),
+            gid: fs.map_guest_gid(source.gid),
             pid: source.pid as i32,
         }
     }
