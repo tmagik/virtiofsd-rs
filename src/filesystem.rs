@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{io, mem};
 
-use crate::soft_idmap::{GuestId, HostGid, HostUid};
+use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostId, HostUid};
 use crate::{fuse, oslib};
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
@@ -1191,6 +1191,26 @@ pub trait FileSystem {
     /// TODO: support this
     fn tmpfile(&self) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions)> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    /// Map the given guest UID to a host UID
+    fn map_guest_uid(&self, guest_uid: GuestUid) -> HostUid {
+        guest_uid.id_mapped()
+    }
+
+    /// Map the given guest GID to a host GID
+    fn map_guest_gid(&self, guest_gid: GuestGid) -> HostGid {
+        guest_gid.id_mapped()
+    }
+
+    /// Map the given host UID to a guest UID
+    fn map_host_uid(&self, host_uid: HostUid) -> GuestUid {
+        host_uid.id_mapped()
+    }
+
+    /// Map the given host GID to a guest GID
+    fn map_host_gid(&self, host_gid: HostGid) -> GuestGid {
+        host_gid.id_mapped()
     }
 }
 
