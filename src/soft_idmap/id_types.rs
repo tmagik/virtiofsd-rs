@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use btree_range_map::{Measure, PartialEnum, RangePartialOrd};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::{Add, Sub};
 
@@ -14,8 +15,9 @@ use std::ops::{Add, Sub};
 pub trait Id:
     Clone + Copy + Display + Eq + From<Self::Inner> + Ord + PartialEq + PartialOrd + Sub<Self>
 {
-    /// Inner raw numerical type
-    type Inner: Clone + Copy;
+    /// Inner raw numerical type.  `Range<Self::Inner>` must be usable as the key for a
+    /// `btree_range_map::RangeMap`, hence the dependencies outside of `Clone + Copy`.
+    type Inner: Clone + Copy + Measure + PartialEnum + RangePartialOrd;
 
     /// Is this a root UID/GID?
     fn is_root(&self) -> bool;
