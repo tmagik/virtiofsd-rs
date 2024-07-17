@@ -23,7 +23,7 @@ use crate::passthrough::inode_store::{
 };
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
-use crate::soft_idmap::{HostGid, HostUid, Id};
+use crate::soft_idmap::{GuestGid, GuestUid, HostGid, HostUid, Id, IdMap};
 use crate::{fuse, oslib};
 use file_handle::{FileHandle, FileOrHandle, OpenableFileHandle};
 use mount_fd::{MPRError, MountFds};
@@ -443,6 +443,9 @@ pub struct PassthroughFs {
     track_migration_info: AtomicBool,
 
     cfg: Config,
+
+    uid_map: IdMap<GuestUid, HostUid>,
+    gid_map: IdMap<GuestGid, HostGid>,
 }
 
 impl PassthroughFs {
@@ -493,6 +496,8 @@ impl PassthroughFs {
             os_facts: oslib::OsFacts::new(),
             track_migration_info: AtomicBool::new(false),
             cfg,
+            uid_map: IdMap::empty(),
+            gid_map: IdMap::empty(),
         };
 
         // Check to see if the client remapped "security.capability", if so,
@@ -2442,6 +2447,22 @@ impl FileSystem for PassthroughFs {
         } else {
             Ok(())
         }
+    }
+
+    fn map_guest_uid(&self, guest_uid: GuestUid) -> HostUid {
+        self.uid_map.map_guest(guest_uid)
+    }
+
+    fn map_guest_gid(&self, guest_gid: GuestGid) -> HostGid {
+        self.gid_map.map_guest(guest_gid)
+    }
+
+    fn map_host_uid(&self, host_uid: HostUid) -> GuestUid {
+        self.uid_map.map_host(host_uid)
+    }
+
+    fn map_host_gid(&self, host_gid: HostGid) -> GuestGid {
+        self.gid_map.map_host(host_gid)
     }
 }
 
