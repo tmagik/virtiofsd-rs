@@ -5,8 +5,9 @@
 use std::convert::TryFrom;
 use std::mem;
 
+use crate::filesystem::FileSystem;
 use crate::macros::enum_value;
-use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostId, HostUid, Id};
+use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostUid, Id};
 use bitflags::bitflags;
 use vm_memory::ByteValued;
 
@@ -597,14 +598,12 @@ pub struct Attr {
 }
 unsafe impl ByteValued for Attr {}
 
-impl From<libc::stat64> for Attr {
-    fn from(st: libc::stat64) -> Attr {
-        Attr::with_flags(st, 0)
-    }
-}
-
 impl Attr {
-    pub fn with_flags(st: libc::stat64, flags: u32) -> Attr {
+    pub fn from_stat64<F: FileSystem>(st: libc::stat64, fs: &F) -> Attr {
+        Attr::with_flags(st, 0, fs)
+    }
+
+    pub fn with_flags<F: FileSystem>(st: libc::stat64, flags: u32, fs: &F) -> Attr {
         Attr {
             ino: st.st_ino,
             size: st.st_size as u64,
@@ -617,8 +616,8 @@ impl Attr {
             ctimensec: st.st_ctime_nsec as u32,
             mode: st.st_mode,
             nlink: st.st_nlink as u32,
-            uid: HostUid::from(st.st_uid).id_mapped(),
-            gid: HostGid::from(st.st_gid).id_mapped(),
+            uid: fs.map_host_uid(HostUid::from(st.st_uid)),
+            gid: fs.map_host_gid(HostGid::from(st.st_gid)),
             rdev: st.st_rdev as u32,
             blksize: st.st_blksize as u32,
             flags,

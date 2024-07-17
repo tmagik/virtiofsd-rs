@@ -271,8 +271,7 @@ impl<F: FileSystem + Sync> Server<F> {
             name,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -311,7 +310,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::from_stat64(st, &self.fs),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
@@ -344,7 +343,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::from_stat64(st, &self.fs),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
@@ -393,8 +392,7 @@ impl<F: FileSystem + Sync> Server<F> {
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -430,8 +428,7 @@ impl<F: FileSystem + Sync> Server<F> {
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -464,8 +461,7 @@ impl<F: FileSystem + Sync> Server<F> {
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -580,8 +576,7 @@ impl<F: FileSystem + Sync> Server<F> {
             bytes_to_cstr(&name)?,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -1350,7 +1345,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     attr_valid: entry.attr_timeout.as_secs(),
                     entry_valid_nsec: entry.entry_timeout.subsec_nanos(),
                     attr_valid_nsec: entry.attr_timeout.subsec_nanos(),
-                    attr: Attr::with_flags(entry.attr, entry.attr_flags),
+                    attr: Attr::with_flags(entry.attr, entry.attr_flags, &self.fs),
                 };
                 let open_out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
@@ -1583,7 +1578,7 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok(0)
         } else {
             if let Some(entry) = entry {
-                cursor.write_all(EntryOut::from(entry).as_slice())?;
+                cursor.write_all(entry.into_fuse(&self.fs).as_slice())?;
             }
 
             let dirent = Dirent {
