@@ -10,7 +10,7 @@ use crate::filesystem::{
 };
 use crate::fuse::*;
 use crate::passthrough::util::einval;
-use crate::soft_idmap::{GuestGid, GuestId};
+use crate::soft_idmap::GuestGid;
 use crate::{oslib, Error, Result};
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
@@ -1657,7 +1657,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     }
 
                     let guest_sup_gid = parse_sup_groups(current_extension_bytes)?;
-                    extensions.sup_gid = Some(guest_sup_gid.id_mapped());
+                    extensions.sup_gid = Some(self.fs.map_guest_gid(guest_sup_gid));
                     debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
                 }
             }
