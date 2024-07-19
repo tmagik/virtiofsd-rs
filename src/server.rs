@@ -376,7 +376,8 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
+        let extensions =
+            self.get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
         match self.fs.symlink(
             Context::from(in_header),
@@ -411,7 +412,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mknod(
             Context::from(in_header),
@@ -446,7 +447,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mkdir(
             Context::from(in_header),
@@ -1306,7 +1307,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
@@ -1583,6 +1584,78 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok(total_len)
         }
     }
+
+    fn get_extensions(
+        &self,
+        options: FsOptions,
+        skip: usize,
+        request_bytes: &[u8],
+    ) -> Result<Extensions> {
+        let mut extensions = Extensions::default();
+
+        if !(options.contains(FsOptions::SECURITY_CTX)
+            || options.contains(FsOptions::CREATE_SUPP_GROUP))
+        {
+            return Ok(extensions);
+        }
+
+        // It's not guaranty to receive an extension even if it's supported by the guest kernel
+        if request_bytes.len() < skip {
+            return Err(Error::DecodeMessage(einval()));
+        }
+
+        // We need to track if a SecCtx was received, because it's valid
+        // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
+        let mut secctx_received = false;
+
+        let mut buf = &request_bytes[skip..];
+        while !buf.is_empty() {
+            let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
+
+            let extension_size = (extension_header.size as usize)
+                .checked_sub(size_of::<ExtHeader>())
+                .ok_or(Error::InvalidHeaderLength)?;
+
+            let (current_extension_bytes, next_extension_bytes) =
+                remaining_bytes.split_at(extension_size);
+
+            let ext_type = ExtType::try_from(extension_header.ext_type)
+                .map_err(|_| Error::DecodeMessage(einval()))?;
+
+            match ext_type {
+                ExtType::SecCtx(nr_secctx) => {
+                    if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
+                        return Err(Error::DecodeMessage(einval()));
+                    }
+
+                    secctx_received = true;
+                    extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
+                    debug!("Extension received: {} SecCtx", nr_secctx);
+                }
+                ExtType::SupGroups => {
+                    if !options.contains(FsOptions::CREATE_SUPP_GROUP)
+                        || extensions.sup_gid.is_some()
+                    {
+                        return Err(Error::DecodeMessage(einval()));
+                    }
+
+                    extensions.sup_gid = parse_sup_groups(current_extension_bytes)?.into();
+                    debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
+                }
+            }
+
+            // Let's process the next extension
+            buf = next_extension_bytes;
+        }
+
+        // The SupGroup extension can be missing, since it is only sent if needed.
+        // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
+        if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
+            return Err(Error::MissingExtension);
+        }
+
+        Ok(extensions)
+    }
 }
 
 impl<F: FileSystem + SerializableFileSystem + Sync> SerializableFileSystem for Server<F> {
@@ -1757,69 +1830,4 @@ fn parse_sup_groups(data: &[u8]) -> Result<u32> {
 
     let (gid, _) = take_object::<u32>(group_id_bytes)?;
     Ok(gid)
-}
-
-fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Result<Extensions> {
-    let mut extensions = Extensions::default();
-
-    if !(options.contains(FsOptions::SECURITY_CTX)
-        || options.contains(FsOptions::CREATE_SUPP_GROUP))
-    {
-        return Ok(extensions);
-    }
-
-    // It's not guaranty to receive an extension even if it's supported by the guest kernel
-    if request_bytes.len() < skip {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // We need to track if a SecCtx was received, because it's valid
-    // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
-    let mut secctx_received = false;
-
-    let mut buf = &request_bytes[skip..];
-    while !buf.is_empty() {
-        let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
-
-        let extension_size = (extension_header.size as usize)
-            .checked_sub(size_of::<ExtHeader>())
-            .ok_or(Error::InvalidHeaderLength)?;
-
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
-
-        let ext_type = ExtType::try_from(extension_header.ext_type)
-            .map_err(|_| Error::DecodeMessage(einval()))?;
-
-        match ext_type {
-            ExtType::SecCtx(nr_secctx) => {
-                if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                secctx_received = true;
-                extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
-                debug!("Extension received: {} SecCtx", nr_secctx);
-            }
-            ExtType::SupGroups => {
-                if !options.contains(FsOptions::CREATE_SUPP_GROUP) || extensions.sup_gid.is_some() {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                extensions.sup_gid = parse_sup_groups(current_extension_bytes)?.into();
-                debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
-            }
-        }
-
-        // Let's process the next extension
-        buf = next_extension_bytes;
-    }
-
-    // The SupGroup extension can be missing, since it is only sent if needed.
-    // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
-    if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
-        return Err(Error::MissingExtension);
-    }
-
-    Ok(extensions)
 }
