@@ -1070,7 +1070,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 let mut err = None;
                 while let Some(dirent) = entries.next() {
                     let remaining = (size as usize).saturating_sub(total_written);
-                    match add_dirent(&mut cursor, remaining, dirent, None) {
+                    match self.add_dirent(&mut cursor, remaining, dirent, None) {
                         // No more space left in the buffer.
                         Ok(0) => break,
                         Ok(bytes_written) => {
@@ -1169,7 +1169,7 @@ impl<F: FileSystem + Sync> Server<F> {
                         self.handle_dirent(&in_header, dirent).and_then(|(d, e)| {
                             entry_inode = Some(e.inode);
                             let remaining = (size as usize).saturating_sub(total_written);
-                            add_dirent(&mut cursor, remaining, d, Some(e))
+                            self.add_dirent(&mut cursor, remaining, d, Some(e))
                         });
                     match bytes_written {
                         Ok(0) => {
@@ -1523,6 +1523,66 @@ impl<F: FileSystem + Sync> Server<F> {
             .unwrap_or_else(|| panic!("unsupported operation"));
         reply_error(e, in_header.unique, w)
     }
+
+    fn add_dirent(
+        &self,
+        cursor: &mut Writer,
+        max: usize,
+        d: DirEntry,
+        entry: Option<Entry>,
+    ) -> io::Result<usize> {
+        // Strip the trailing '\0'.
+        let name = d.name.to_bytes();
+        if name.len() > u32::MAX as usize {
+            return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
+        }
+
+        let dirent_len = size_of::<Dirent>()
+            .checked_add(name.len())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+
+        // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
+        // an overflow then this dirent cannot be properly padded.
+        let padded_dirent_len = dirent_len
+            .checked_add(7)
+            .map(|l| l & !7)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+
+        let total_len = if entry.is_some() {
+            padded_dirent_len
+                .checked_add(size_of::<EntryOut>())
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?
+        } else {
+            padded_dirent_len
+        };
+
+        if max < total_len {
+            Ok(0)
+        } else {
+            if let Some(entry) = entry {
+                cursor.write_all(EntryOut::from(entry).as_slice())?;
+            }
+
+            let dirent = Dirent {
+                ino: d.ino,
+                off: d.offset,
+                namelen: name.len() as u32,
+                type_: d.type_,
+            };
+
+            cursor.write_all(dirent.as_slice())?;
+            cursor.write_all(name)?;
+
+            // We know that `dirent_len` <= `padded_dirent_len` due to the check above
+            // so there's no need for checked arithmetic.
+            let padding = padded_dirent_len - dirent_len;
+            if padding > 0 {
+                cursor.write_all(&DIRENT_PADDING[..padding])?;
+            }
+
+            Ok(total_len)
+        }
+    }
 }
 
 impl<F: FileSystem + SerializableFileSystem + Sync> SerializableFileSystem for Server<F> {
@@ -1632,65 +1692,6 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     // Convert to a `CStr` first so that we can drop the '\0' byte at the end
     // and make sure there are no interior '\0' bytes.
     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
-}
-
-fn add_dirent(
-    cursor: &mut Writer,
-    max: usize,
-    d: DirEntry,
-    entry: Option<Entry>,
-) -> io::Result<usize> {
-    // Strip the trailing '\0'.
-    let name = d.name.to_bytes();
-    if name.len() > u32::MAX as usize {
-        return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
-    }
-
-    let dirent_len = size_of::<Dirent>()
-        .checked_add(name.len())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-
-    // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
-    // an overflow then this dirent cannot be properly padded.
-    let padded_dirent_len = dirent_len
-        .checked_add(7)
-        .map(|l| l & !7)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-
-    let total_len = if entry.is_some() {
-        padded_dirent_len
-            .checked_add(size_of::<EntryOut>())
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?
-    } else {
-        padded_dirent_len
-    };
-
-    if max < total_len {
-        Ok(0)
-    } else {
-        if let Some(entry) = entry {
-            cursor.write_all(EntryOut::from(entry).as_slice())?;
-        }
-
-        let dirent = Dirent {
-            ino: d.ino,
-            off: d.offset,
-            namelen: name.len() as u32,
-            type_: d.type_,
-        };
-
-        cursor.write_all(dirent.as_slice())?;
-        cursor.write_all(name)?;
-
-        // We know that `dirent_len` <= `padded_dirent_len` due to the check above
-        // so there's no need for checked arithmetic.
-        let padding = padded_dirent_len - dirent_len;
-        if padding > 0 {
-            cursor.write_all(&DIRENT_PADDING[..padding])?;
-        }
-
-        Ok(total_len)
-    }
 }
 
 fn take_object<T: ByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
