@@ -7,7 +7,7 @@ use crate::passthrough::file_handle::{FileHandle, FileOrHandle};
 use crate::passthrough::stat::MountId;
 use crate::passthrough::util::{ebadf, get_path_by_fd, is_safe_inode, reopen_fd_through_proc};
 use crate::util::other_io_error;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -85,6 +85,16 @@ struct InodeStoreInner {
 #[derive(Default)]
 pub struct InodeStore {
     inner: Arc<RwLock<InodeStoreInner>>,
+}
+
+/// Iterates over the inode store
+pub struct InodeIterator<'a> {
+    /// Inode store
+    store: &'a InodeStore,
+    /// Inode IDs already iterated over
+    ids_done: HashSet<Inode>,
+    /// Inode IDs not yet iterated over
+    ids_to_do: Vec<Inode>,
 }
 
 impl<'a> InodeData {
@@ -333,10 +343,14 @@ impl InodeStore {
         self.inner.read().unwrap().inode_by_handle(handle)
     }
 
-    /// Invoke `func()` on each inode, collect all results, and return them.  Note that the inode
-    /// store is read-locked when `func()` is called.
-    pub fn map<V, F: Fn(&Arc<InodeData>) -> V>(&self, func: F) -> Vec<V> {
-        self.inner.read().unwrap().data.values().map(func).collect()
+    /// Iterate over every inode that we have in the store, not keeping the store locked.
+    /// Also returns inodes that are added while iterating.
+    pub fn iter(&self) -> InodeIterator<'_> {
+        InodeIterator {
+            store: self,
+            ids_done: HashSet::new(),
+            ids_to_do: Vec::new(),
+        }
     }
 
     /// Turn the weak reference `inode` into a strong one (increments its refcount)
@@ -617,5 +631,36 @@ impl Drop for InodeStore {
     /// `InodeStoreInner` from being dropped.
     fn drop(&mut self) {
         self.inner.write().unwrap().clear();
+    }
+}
+
+impl Iterator for InodeIterator<'_> {
+    type Item = Arc<InodeData>;
+
+    fn next(&mut self) -> Option<Arc<InodeData>> {
+        let id = if let Some(id) = self.ids_to_do.pop() {
+            id
+        } else {
+            let store = self.store.inner.read().unwrap();
+            // Update to-do list when empty: Add all inodes that we have not yet returned; if there
+            // are no new inodes, return `None`, ending iteration.
+            // Note that inode IDs are never reused; new inodes always get an ID that is greater
+            // than all previously assigned IDs.  We can theoretically overflow, but that is
+            // something we assume will not happen (or we would immediately overflow into
+            // `fuse::ROOT_ID`, which would break a lot of things).
+            self.ids_to_do = store
+                .data
+                .keys()
+                .filter(|id| !self.ids_done.contains(id))
+                .copied()
+                .collect();
+            self.ids_to_do.pop()?
+        };
+
+        self.ids_done.insert(id);
+        // Get the `InodeData`, if it (still) exists.  If not, fetch the next inode.
+        // (Keep read lock in own block to ensure its scope ends before `self.next()`.)
+        let inode_data = { self.store.inner.read().unwrap().get(id).cloned() };
+        inode_data.or_else(|| self.next())
     }
 }
