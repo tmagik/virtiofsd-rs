@@ -42,6 +42,7 @@ pub(super) struct NegotiatedOpts {
     pub(super) announce_submounts: bool,
     pub(super) posix_acl: bool,
     pub(super) sup_group_extension: bool,
+    pub(super) owner_uid_gid_extension: bool,
 }
 
 /// Serializable data for an inode that has been looked up

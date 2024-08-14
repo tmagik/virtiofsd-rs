@@ -979,7 +979,9 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::MAX_PAGES
             | FsOptions::SUBMOUNTS
             | FsOptions::INIT_EXT
-            | FsOptions::CREATE_SUPP_GROUP;
+            | FsOptions::CREATE_SUPP_GROUP
+            | FsOptions::OWNER_UID_GID_EXT
+            | FsOptions::ALLOW_IDMAP;
 
         let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
         let capable = FsOptions::from_bits_truncate(flags_64);
@@ -1758,11 +1760,18 @@ fn parse_sup_groups(data: &[u8]) -> Result<u32> {
     Ok(gid)
 }
 
+fn parse_owner_uid_gid(data: &[u8]) -> Result<OwnerUidGid> {
+    let (owner_uid_gid, _) = take_object::<OwnerUidGid>(data)?;
+
+    Ok(owner_uid_gid)
+}
+
 fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Result<Extensions> {
     let mut extensions = Extensions::default();
 
     if !(options.contains(FsOptions::SECURITY_CTX)
-        || options.contains(FsOptions::CREATE_SUPP_GROUP))
+        || options.contains(FsOptions::CREATE_SUPP_GROUP)
+        || options.contains(FsOptions::OWNER_UID_GID_EXT))
     {
         return Ok(extensions);
     }
@@ -1807,6 +1816,19 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
 
                 extensions.sup_gid = parse_sup_groups(current_extension_bytes)?.into();
                 debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
+            }
+            ExtType::OwnerUidGid => {
+                if !options.contains(FsOptions::OWNER_UID_GID_EXT)
+                    || extensions.owner_uid_gid.is_some()
+                {
+                    return Err(Error::DecodeMessage(einval()));
+                }
+
+                extensions.owner_uid_gid = parse_owner_uid_gid(current_extension_bytes)?.into();
+                debug!(
+                    "Extension received: OwnerUidGid({:?})",
+                    extensions.owner_uid_gid
+                );
             }
         }
 

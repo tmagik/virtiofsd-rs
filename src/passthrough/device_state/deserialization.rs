@@ -124,6 +124,9 @@ impl serialized::NegotiatedOpts {
         fs.sup_group_extension
             .store(self.sup_group_extension, Ordering::Relaxed);
 
+        fs.owner_uid_gid_extension
+            .store(self.owner_uid_gid_extension, Ordering::Relaxed);
+
         Ok(())
     }
 }

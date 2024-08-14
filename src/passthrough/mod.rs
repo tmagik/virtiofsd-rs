@@ -441,6 +441,9 @@ pub struct PassthroughFs {
     // should then also make sure newly created inodes immediately have their migration info set.
     track_migration_info: AtomicBool,
 
+    // Whether the guest kernel supports the inode owner UID/GID extension.
+    owner_uid_gid_extension: AtomicBool,
+
     cfg: Config,
 }
 
@@ -491,6 +494,7 @@ impl PassthroughFs {
             sup_group_extension: AtomicBool::new(false),
             os_facts: oslib::OsFacts::new(),
             track_migration_info: AtomicBool::new(false),
+            owner_uid_gid_extension: AtomicBool::new(false),
             cfg,
         };
 
@@ -1054,7 +1058,14 @@ impl PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<RawFd> {
         let fd = {
-            let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
+            let (uid, gid) = if self.owner_uid_gid_extension.load(Ordering::Relaxed) {
+                let owner_uid_gid = extensions.owner_uid_gid.unwrap();
+                (owner_uid_gid.uid, owner_uid_gid.gid)
+            } else {
+                (ctx.uid, ctx.gid)
+            };
+
+            let _credentials_guard = UnixCredentials::new(uid, gid)
                 .supplementary_gid(
                     self.sup_group_extension.load(Ordering::Relaxed),
                     extensions.sup_gid,
@@ -1310,6 +1321,10 @@ impl FileSystem for PassthroughFs {
             self.sup_group_extension.store(true, Ordering::Relaxed);
         }
 
+        if capable.contains(FsOptions::OWNER_UID_GID_EXT) {
+            self.owner_uid_gid_extension.store(true, Ordering::Relaxed);
+        }
+
         Ok(opts)
     }
 
@@ -1320,6 +1335,7 @@ impl FileSystem for PassthroughFs {
         self.announce_submounts.store(false, Ordering::Relaxed);
         self.posix_acl.store(false, Ordering::Relaxed);
         self.sup_group_extension.store(false, Ordering::Relaxed);
+        self.owner_uid_gid_extension.store(false, Ordering::Relaxed);
     }
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<libc::statvfs64> {
@@ -1381,7 +1397,14 @@ impl FileSystem for PassthroughFs {
         let parent_file = data.get_file()?;
 
         let res = {
-            let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
+            let (uid, gid) = if self.owner_uid_gid_extension.load(Ordering::Relaxed) {
+                let owner_uid_gid = extensions.owner_uid_gid.unwrap();
+                (owner_uid_gid.uid, owner_uid_gid.gid)
+            } else {
+                (ctx.uid, ctx.gid)
+            };
+
+            let _credentials_guard = UnixCredentials::new(uid, gid)
                 .supplementary_gid(
                     self.sup_group_extension.load(Ordering::Relaxed),
                     extensions.sup_gid,
@@ -1862,7 +1885,14 @@ impl FileSystem for PassthroughFs {
         let parent_file = data.get_file()?;
 
         let res = {
-            let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
+            let (uid, gid) = if self.owner_uid_gid_extension.load(Ordering::Relaxed) {
+                let owner_uid_gid = extensions.owner_uid_gid.unwrap();
+                (owner_uid_gid.uid, owner_uid_gid.gid)
+            } else {
+                (ctx.uid, ctx.gid)
+            };
+
+            let _credentials_guard = UnixCredentials::new(uid, gid)
                 .supplementary_gid(
                     self.sup_group_extension.load(Ordering::Relaxed),
                     extensions.sup_gid,
@@ -1945,7 +1975,14 @@ impl FileSystem for PassthroughFs {
         let parent_file = data.get_file()?;
 
         let res = {
-            let _credentials_guard = UnixCredentials::new(ctx.uid, ctx.gid)
+            let (uid, gid) = if self.owner_uid_gid_extension.load(Ordering::Relaxed) {
+                let owner_uid_gid = extensions.owner_uid_gid.unwrap();
+                (owner_uid_gid.uid, owner_uid_gid.gid)
+            } else {
+                (ctx.uid, ctx.gid)
+            };
+
+            let _credentials_guard = UnixCredentials::new(uid, gid)
                 .supplementary_gid(
                     self.sup_group_extension.load(Ordering::Relaxed),
                     extensions.sup_gid,

@@ -356,6 +356,7 @@ impl From<fuse::InHeader> for Context {
 pub struct Extensions {
     pub secctx: Option<SecContext>,
     pub sup_gid: Option<u32>,
+    pub owner_uid_gid: Option<fuse::OwnerUidGid>,
 }
 
 /// Additional security context associated with requests.

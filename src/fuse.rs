@@ -203,6 +203,10 @@ const CREATE_SUPP_GROUP: u64 = 1 << 34;
 /// Relax restrictions in FOPEN_DIRECT_IO mode to allow shared mmap.
 const DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
 
+/// We need these extensions for idmapped mounts support
+const OWNER_UID_GID_EXT: u64 = 1 << 40;
+const ALLOW_IDMAP: u64 = 1 << 41;
+
 bitflags! {
     /// A bitfield passed in as a parameter to and returned from the `init` method of the
     /// `FileSystem` trait.
@@ -456,6 +460,13 @@ bitflags! {
 
         /// Allow shared mmap'ing of files in DIRECT_IO.
         const DIRECT_IO_ALLOW_MMAP = DIRECT_IO_ALLOW_MMAP;
+
+        /// Add inode owner UID/GID info to create, mkdir, symlink
+        /// and mknod.
+        const OWNER_UID_GID_EXT = OWNER_UID_GID_EXT;
+
+        /// Indicates if idmapped mounts are allowed for virtiofs.
+        const ALLOW_IDMAP = ALLOW_IDMAP;
     }
 }
 
@@ -1356,6 +1367,7 @@ pub struct ExtHeader {
 /// Types `0..MAX_NR_SECCTX` are reserved for `SecCtx` extension for backward compatibility.
 const MAX_NR_SECCTX: u32 = 31; // Maximum value of `SecctxHeader::nr_secctx`
 const EXT_SUP_GROUPS: u32 = 32;
+const EXT_OWNER_UID_GID: u32 = 33;
 
 unsafe impl ByteValued for ExtHeader {}
 
@@ -1366,6 +1378,8 @@ pub enum ExtType {
     SecCtx(u32),
     /// `Supplementary groups
     SupGroups,
+    /// Owner UID/GID extensions (for idmapped mounts)
+    OwnerUidGid,
 }
 
 impl TryFrom<u32> for ExtType {
@@ -1375,6 +1389,7 @@ impl TryFrom<u32> for ExtType {
         match value {
             v if v <= MAX_NR_SECCTX => Ok(Self::SecCtx(value)),
             v if v == EXT_SUP_GROUPS => Ok(Self::SupGroups),
+            v if v == EXT_OWNER_UID_GID => Ok(Self::OwnerUidGid),
             _ => Err(()),
         }
     }
@@ -1416,3 +1431,15 @@ pub struct SuppGroups {
 }
 
 unsafe impl ByteValued for SuppGroups {}
+
+/// Inode owner UID/GID extension
+/// `uid`: inode owner UID
+/// `gid`: inode owner GID
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct OwnerUidGid {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+unsafe impl ByteValued for OwnerUidGid {}

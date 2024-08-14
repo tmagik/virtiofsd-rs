@@ -93,6 +93,7 @@ impl From<&PassthroughFs> for serialized::NegotiatedOpts {
             announce_submounts: fs.announce_submounts.load(Ordering::Relaxed),
             posix_acl: fs.posix_acl.load(Ordering::Relaxed),
             sup_group_extension: fs.sup_group_extension.load(Ordering::Relaxed),
+            owner_uid_gid_extension: fs.owner_uid_gid_extension.load(Ordering::Relaxed),
         }
     }
 }
