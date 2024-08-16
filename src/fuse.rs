@@ -5,7 +5,9 @@
 use std::convert::TryFrom;
 use std::mem;
 
+use crate::filesystem::FileSystem;
 use crate::macros::enum_value;
+use crate::soft_idmap::{GuestGid, GuestUid, HostGid, HostUid, Id};
 use bitflags::bitflags;
 use vm_memory::ByteValued;
 
@@ -588,22 +590,20 @@ pub struct Attr {
     pub ctimensec: u32,
     pub mode: u32,
     pub nlink: u32,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub rdev: u32,
     pub blksize: u32,
     pub flags: u32,
 }
 unsafe impl ByteValued for Attr {}
 
-impl From<libc::stat64> for Attr {
-    fn from(st: libc::stat64) -> Attr {
-        Attr::with_flags(st, 0)
-    }
-}
-
 impl Attr {
-    pub fn with_flags(st: libc::stat64, flags: u32) -> Attr {
+    pub fn from_stat64<F: FileSystem>(st: libc::stat64, fs: &F) -> Attr {
+        Attr::with_flags(st, 0, fs)
+    }
+
+    pub fn with_flags<F: FileSystem>(st: libc::stat64, flags: u32, fs: &F) -> Attr {
         Attr {
             ino: st.st_ino,
             size: st.st_size as u64,
@@ -616,8 +616,8 @@ impl Attr {
             ctimensec: st.st_ctime_nsec as u32,
             mode: st.st_mode,
             nlink: st.st_nlink as u32,
-            uid: st.st_uid,
-            gid: st.st_gid,
+            uid: fs.map_host_uid(HostUid::from(st.st_uid)),
+            gid: fs.map_host_gid(HostGid::from(st.st_gid)),
             rdev: st.st_rdev as u32,
             blksize: st.st_blksize as u32,
             flags,
@@ -846,25 +846,25 @@ pub struct SetattrIn {
     pub ctimensec: u32,
     pub mode: u32,
     pub unused4: u32,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub unused5: u32,
 }
 unsafe impl ByteValued for SetattrIn {}
 
-impl From<SetattrIn> for libc::stat64 {
-    fn from(sai: SetattrIn) -> libc::stat64 {
+impl SetattrIn {
+    pub fn into_stat64<F: FileSystem>(self, fs: &F) -> libc::stat64 {
         let mut out: libc::stat64 = unsafe { mem::zeroed() };
-        out.st_mode = sai.mode;
-        out.st_uid = sai.uid;
-        out.st_gid = sai.gid;
-        out.st_size = sai.size as i64;
-        out.st_atime = sai.atime as i64;
-        out.st_mtime = sai.mtime as i64;
-        out.st_ctime = sai.ctime as i64;
-        out.st_atime_nsec = sai.atimensec.into();
-        out.st_mtime_nsec = sai.mtimensec.into();
-        out.st_ctime_nsec = sai.ctimensec.into();
+        out.st_mode = self.mode;
+        out.st_uid = fs.map_guest_uid(self.uid).unwrap();
+        out.st_gid = fs.map_guest_gid(self.gid).unwrap();
+        out.st_size = self.size as i64;
+        out.st_atime = self.atime as i64;
+        out.st_mtime = self.mtime as i64;
+        out.st_ctime = self.ctime as i64;
+        out.st_atime_nsec = self.atimensec.into();
+        out.st_mtime_nsec = self.mtimensec.into();
+        out.st_ctime_nsec = self.ctimensec.into();
 
         out
     }
@@ -1159,8 +1159,8 @@ pub struct InHeader {
     pub opcode: u32,
     pub unique: u64,
     pub nodeid: u64,
-    pub uid: u32,
-    pub gid: u32,
+    pub uid: GuestUid,
+    pub gid: GuestGid,
     pub pid: u32,
     pub total_extlen: u16, // length of extensions in 8-byte units
     pub padding: u16,
@@ -1412,7 +1412,7 @@ unsafe impl ByteValued for SecctxHeader {}
 #[derive(Debug, Default, Copy, Clone)]
 pub struct SuppGroups {
     pub nr_groups: u32,
-    // uint32_t	groups[];
+    // groups: [GuestGid];
 }
 
 unsafe impl ByteValued for SuppGroups {}

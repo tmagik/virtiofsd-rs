@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{io, mem};
 
+use crate::soft_idmap::{GuestGid, GuestId, GuestUid, HostGid, HostId, HostUid};
 use crate::{fuse, oslib};
 
 use super::fs_cache_req_handler::FsCacheReqHandler;
@@ -48,16 +49,16 @@ pub struct Entry {
     pub entry_timeout: Duration,
 }
 
-impl From<Entry> for fuse::EntryOut {
-    fn from(entry: Entry) -> fuse::EntryOut {
+impl Entry {
+    pub fn into_fuse<F: FileSystem>(self, fs: &F) -> fuse::EntryOut {
         fuse::EntryOut {
-            nodeid: entry.inode,
-            generation: entry.generation,
-            entry_valid: entry.entry_timeout.as_secs(),
-            attr_valid: entry.attr_timeout.as_secs(),
-            entry_valid_nsec: entry.entry_timeout.subsec_nanos(),
-            attr_valid_nsec: entry.attr_timeout.subsec_nanos(),
-            attr: fuse::Attr::with_flags(entry.attr, entry.attr_flags),
+            nodeid: self.inode,
+            generation: self.generation,
+            entry_valid: self.entry_timeout.as_secs(),
+            attr_valid: self.attr_timeout.as_secs(),
+            entry_valid_nsec: self.entry_timeout.subsec_nanos(),
+            attr_valid_nsec: self.attr_timeout.subsec_nanos(),
+            attr: fuse::Attr::with_flags(self.attr, self.attr_flags, fs),
         }
     }
 }
@@ -332,20 +333,20 @@ impl<'a, W: ZeroCopyWriter> ZeroCopyWriter for &'a mut W {
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
     /// The user ID of the calling process.
-    pub uid: libc::uid_t,
+    pub uid: HostUid,
 
     /// The group ID of the calling process.
-    pub gid: libc::gid_t,
+    pub gid: HostGid,
 
     /// The thread group ID of the calling process.
     pub pid: libc::pid_t,
 }
 
-impl From<fuse::InHeader> for Context {
-    fn from(source: fuse::InHeader) -> Self {
+impl Context {
+    pub fn from_fuse<F: FileSystem>(source: fuse::InHeader, fs: &F) -> Self {
         Context {
-            uid: source.uid,
-            gid: source.gid,
+            uid: fs.map_guest_uid(source.uid),
+            gid: fs.map_guest_gid(source.gid),
             pid: source.pid as i32,
         }
     }
@@ -355,7 +356,7 @@ impl From<fuse::InHeader> for Context {
 #[derive(Clone, Default, Debug)]
 pub struct Extensions {
     pub secctx: Option<SecContext>,
-    pub sup_gid: Option<u32>,
+    pub sup_gid: Option<HostGid>,
 }
 
 /// Additional security context associated with requests.
@@ -1190,6 +1191,26 @@ pub trait FileSystem {
     /// TODO: support this
     fn tmpfile(&self) -> io::Result<(Entry, Option<Self::Handle>, OpenOptions)> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    /// Map the given guest UID to a host UID
+    fn map_guest_uid(&self, guest_uid: GuestUid) -> HostUid {
+        guest_uid.id_mapped()
+    }
+
+    /// Map the given guest GID to a host GID
+    fn map_guest_gid(&self, guest_gid: GuestGid) -> HostGid {
+        guest_gid.id_mapped()
+    }
+
+    /// Map the given host UID to a guest UID
+    fn map_host_uid(&self, host_uid: HostUid) -> GuestUid {
+        host_uid.id_mapped()
+    }
+
+    /// Map the given host GID to a guest GID
+    fn map_host_gid(&self, host_gid: HostGid) -> GuestGid {
+        host_gid.id_mapped()
     }
 }
 

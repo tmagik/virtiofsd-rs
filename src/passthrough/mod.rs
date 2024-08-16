@@ -25,6 +25,7 @@ use crate::passthrough::inode_store::{
 };
 use crate::passthrough::util::{ebadf, is_safe_inode, openat, reopen_fd_through_proc};
 use crate::read_dir::ReadDir;
+use crate::soft_idmap::{self, GuestGid, GuestUid, HostGid, HostUid, Id, IdMap};
 use crate::util::{other_io_error, ResultErrorContext};
 use crate::{fuse, oslib};
 use file_handle::{FileHandle, FileOrHandle, OpenableFileHandle};
@@ -32,6 +33,7 @@ use mount_fd::{MPRError, MountFds};
 use stat::{statx, StatExt};
 use std::borrow::Cow;
 use std::collections::{btree_map, BTreeMap};
+use std::convert::TryInto;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -362,6 +364,10 @@ pub struct Config {
     ///
     /// The default is `FindPaths`.
     pub migration_mode: MigrationMode,
+
+    /// Is `take()`n when `PassthroughFs` is created, i.e. `None` during runtime.
+    pub uid_map: Option<Vec<soft_idmap::cmdline::IdMap>>,
+    pub gid_map: Option<Vec<soft_idmap::cmdline::IdMap>>,
 }
 
 impl Default for Config {
@@ -391,6 +397,8 @@ impl Default for Config {
             migration_verify_handles: false,
             migration_confirm_paths: false,
             migration_mode: MigrationMode::FindPaths,
+            uid_map: None,
+            gid_map: None,
         }
     }
 }
@@ -449,6 +457,9 @@ pub struct PassthroughFs {
     track_migration_info: AtomicBool,
 
     cfg: Config,
+
+    uid_map: IdMap<GuestUid, HostUid>,
+    gid_map: IdMap<GuestGid, HostGid>,
 }
 
 impl PassthroughFs {
@@ -484,6 +495,18 @@ impl PassthroughFs {
             Some(MountFds::new(mountinfo_fd, cfg.mountinfo_prefix.clone()))
         };
 
+        let uid_map = if let Some(map) = cfg.uid_map.take() {
+            map.try_into().err_context(|| "UID map")?
+        } else {
+            IdMap::empty()
+        };
+
+        let gid_map = if let Some(map) = cfg.gid_map.take() {
+            map.try_into().err_context(|| "GID map")?
+        } else {
+            IdMap::empty()
+        };
+
         let mut fs = PassthroughFs {
             inodes: Default::default(),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
@@ -499,6 +522,8 @@ impl PassthroughFs {
             os_facts: oslib::OsFacts::new(),
             track_migration_info: AtomicBool::new(false),
             cfg,
+            uid_map,
+            gid_map,
         };
 
         // Check to see if the client remapped "security.capability", if so,
@@ -2196,19 +2221,22 @@ impl FileSystem for PassthroughFs {
             return Ok(());
         }
 
+        let st_uid = HostUid::from(st.st_uid);
+        let st_gid = HostGid::from(st.st_gid);
+
         if (mode & libc::R_OK) != 0
-            && ctx.uid != 0
-            && (st.st_uid != ctx.uid || st.st_mode & 0o400 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o040 == 0)
+            && !ctx.uid.is_root()
+            && (st_uid != ctx.uid || st.st_mode & 0o400 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o040 == 0)
             && st.st_mode & 0o004 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
         }
 
         if (mode & libc::W_OK) != 0
-            && ctx.uid != 0
-            && (st.st_uid != ctx.uid || st.st_mode & 0o200 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o020 == 0)
+            && !ctx.uid.is_root()
+            && (st_uid != ctx.uid || st.st_mode & 0o200 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o020 == 0)
             && st.st_mode & 0o002 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -2217,9 +2245,9 @@ impl FileSystem for PassthroughFs {
         // root can only execute something if it is executable by one of the owner, the group, or
         // everyone.
         if (mode & libc::X_OK) != 0
-            && (ctx.uid != 0 || st.st_mode & 0o111 == 0)
-            && (st.st_uid != ctx.uid || st.st_mode & 0o100 == 0)
-            && (st.st_gid != ctx.gid || st.st_mode & 0o010 == 0)
+            && (!ctx.uid.is_root() || st.st_mode & 0o111 == 0)
+            && (st_uid != ctx.uid || st.st_mode & 0o100 == 0)
+            && (st_gid != ctx.gid || st.st_mode & 0o010 == 0)
             && st.st_mode & 0o001 == 0
         {
             return Err(io::Error::from_raw_os_error(libc::EACCES));
@@ -2583,6 +2611,22 @@ impl FileSystem for PassthroughFs {
         } else {
             Ok(())
         }
+    }
+
+    fn map_guest_uid(&self, guest_uid: GuestUid) -> HostUid {
+        self.uid_map.map_guest(guest_uid)
+    }
+
+    fn map_guest_gid(&self, guest_gid: GuestGid) -> HostGid {
+        self.gid_map.map_guest(guest_gid)
+    }
+
+    fn map_host_uid(&self, host_uid: HostUid) -> GuestUid {
+        self.uid_map.map_host(host_uid)
+    }
+
+    fn map_host_gid(&self, host_gid: HostGid) -> GuestGid {
+        self.gid_map.map_host(host_gid)
     }
 }
 

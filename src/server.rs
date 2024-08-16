@@ -10,6 +10,7 @@ use crate::filesystem::{
 };
 use crate::fuse::*;
 use crate::passthrough::util::einval;
+use crate::soft_idmap::GuestGid;
 use crate::{oslib, Error, Result};
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
@@ -182,7 +183,7 @@ impl<F: FileSystem + Sync> Server<F> {
             } = r.read_obj().map_err(Error::DecodeMessage)?;
 
             match self.fs.setupmapping(
-                Context::from(in_header),
+                Context::from_fuse(in_header, &self.fs),
                 in_header.nodeid.into(),
                 fh.into(),
                 foffset,
@@ -239,7 +240,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
             match self
                 .fs
-                .removemapping(Context::from(in_header), requests, req)
+                .removemapping(Context::from_fuse(in_header, &self.fs), requests, req)
             {
                 Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
                 Err(e) => reply_error(e, in_header.unique, w),
@@ -264,13 +265,13 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(buf.as_ref())?;
 
-        match self
-            .fs
-            .lookup(Context::from(in_header), in_header.nodeid.into(), name)
-        {
+        match self.fs.lookup(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            name,
+        ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -280,8 +281,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        self.fs
-            .forget(Context::from(in_header), in_header.nodeid.into(), nlookup);
+        self.fs.forget(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            nlookup,
+        );
 
         // There is no reply for forget messages.
         Ok(0)
@@ -296,16 +300,17 @@ impl<F: FileSystem + Sync> Server<F> {
             None
         };
 
-        match self
-            .fs
-            .getattr(Context::from(in_header), in_header.nodeid.into(), handle)
-        {
+        match self.fs.getattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            handle,
+        ) {
             Ok((st, timeout)) => {
                 let out = AttrOut {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::from_stat64(st, &self.fs),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
@@ -324,10 +329,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let valid = SetattrValid::from_bits_truncate(setattr_in.valid);
 
-        let st: libc::stat64 = setattr_in.into();
+        let st = setattr_in.into_stat64(&self.fs);
 
         match self.fs.setattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             st,
             handle,
@@ -338,7 +343,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     attr_valid: timeout.as_secs(),
                     attr_valid_nsec: timeout.subsec_nanos(),
                     dummy: 0,
-                    attr: st.into(),
+                    attr: Attr::from_stat64(st, &self.fs),
                 };
                 reply_ok(Some(out), None, in_header.unique, w)
             }
@@ -347,10 +352,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn readlink(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .readlink(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.readlink(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(linkname) => {
                 // We need to disambiguate the option type here even though it is `None`.
                 reply_ok(None::<u8>, Some(&linkname), in_header.unique, w)
@@ -376,18 +381,18 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
+        let extensions =
+            self.get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
         match self.fs.symlink(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             bytes_to_cstr(linkname)?,
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -411,10 +416,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mknod(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -423,8 +428,7 @@ impl<F: FileSystem + Sync> Server<F> {
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -446,10 +450,10 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         match self.fs.mkdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -457,8 +461,7 @@ impl<F: FileSystem + Sync> Server<F> {
             extensions,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -474,7 +477,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.unlink(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
         ) {
@@ -492,7 +495,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.rmdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
         ) {
@@ -528,7 +531,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let (oldname, newname) = buf.split_at(split_pos);
 
         match self.fs.rename(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(oldname)?,
             newdir.into(),
@@ -567,14 +570,13 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
         match self.fs.link(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             oldnodeid.into(),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
         ) {
             Ok(entry) => {
-                let out = EntryOut::from(entry);
-
+                let out = entry.into_fuse(&self.fs);
                 reply_ok(Some(out), None, in_header.unique, w)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -589,7 +591,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
         match self.fs.open(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             kill_priv,
             flags,
@@ -628,7 +630,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let data_writer = ZcWriter(w.split_at(size_of::<OutHeader>()).unwrap());
 
         match self.fs.read(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             data_writer,
@@ -677,7 +679,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let data_reader = ZcReader(r);
 
         match self.fs.write(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             data_reader,
@@ -701,10 +703,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn statfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .statfs(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.statfs(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(st) => reply_ok(Some(Kstatfs::from(st)), None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -727,7 +729,7 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         match self.fs.release(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             flags,
             fh.into(),
@@ -747,7 +749,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let datasync = fsync_flags & 0x1 != 0;
 
         match self.fs.fsync(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
@@ -808,7 +810,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         match self.fs.setxattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             value,
@@ -840,7 +842,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         match self.fs.getxattr(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(&name)?,
             size,
@@ -869,10 +871,11 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        match self
-            .fs
-            .listxattr(Context::from(in_header), in_header.nodeid.into(), size)
-        {
+        match self.fs.listxattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            size,
+        ) {
             Ok(ListxattrReply::Names(val)) => reply_ok(None::<u8>, Some(&val), in_header.unique, w),
             Ok(ListxattrReply::Count(count)) => {
                 let out = GetxattrOut {
@@ -897,10 +900,11 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let name = bytes_to_cstr(&buf)?;
 
-        match self
-            .fs
-            .removexattr(Context::from(in_header), in_header.nodeid.into(), name)
-        {
+        match self.fs.removexattr(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            name,
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -910,7 +914,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let FlushIn { fh, lock_owner, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.flush(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             lock_owner,
@@ -1016,10 +1020,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn opendir(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let OpenIn { flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .opendir(Context::from(in_header), in_header.nodeid.into(), flags)
-        {
+        match self.fs.opendir(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            flags,
+        ) {
             Ok((handle, opts)) => {
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
@@ -1059,7 +1064,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let unique = in_header.unique;
         let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
         let result = match self.fs.readdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             size,
@@ -1070,7 +1075,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 let mut err = None;
                 while let Some(dirent) = entries.next() {
                     let remaining = (size as usize).saturating_sub(total_written);
-                    match add_dirent(&mut cursor, remaining, dirent, None) {
+                    match self.add_dirent(&mut cursor, remaining, dirent, None) {
                         // No more space left in the buffer.
                         Ok(0) => break,
                         Ok(bytes_written) => {
@@ -1121,8 +1126,11 @@ impl<F: FileSystem + Sync> Server<F> {
                 entry_timeout: Duration::from_secs(0),
             }
         } else {
-            self.fs
-                .lookup(Context::from(*in_header), parent, dir_entry.name)?
+            self.fs.lookup(
+                Context::from_fuse(*in_header, &self.fs),
+                parent,
+                dir_entry.name,
+            )?
         };
 
         Ok((dir_entry, entry))
@@ -1154,7 +1162,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let unique = in_header.unique;
         let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
         let result = match self.fs.readdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             size,
@@ -1169,7 +1177,7 @@ impl<F: FileSystem + Sync> Server<F> {
                         self.handle_dirent(&in_header, dirent).and_then(|(d, e)| {
                             entry_inode = Some(e.inode);
                             let remaining = (size as usize).saturating_sub(total_written);
-                            add_dirent(&mut cursor, remaining, d, Some(e))
+                            self.add_dirent(&mut cursor, remaining, d, Some(e))
                         });
                     match bytes_written {
                         Ok(0) => {
@@ -1177,7 +1185,11 @@ impl<F: FileSystem + Sync> Server<F> {
                             // that created the Entry or we will end up with mismatched lookup
                             // counts.
                             if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
+                                self.fs.forget(
+                                    Context::from_fuse(in_header, &self.fs),
+                                    inode.into(),
+                                    1,
+                                );
                             }
                             break;
                         }
@@ -1186,7 +1198,11 @@ impl<F: FileSystem + Sync> Server<F> {
                         }
                         Err(e) => {
                             if let Some(inode) = entry_inode {
-                                self.fs.forget(Context::from(in_header), inode.into(), 1);
+                                self.fs.forget(
+                                    Context::from_fuse(in_header, &self.fs),
+                                    inode.into(),
+                                    1,
+                                );
                             }
 
                             if total_written == 0 {
@@ -1221,7 +1237,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let ReleaseIn { fh, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.releasedir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             flags,
             fh.into(),
@@ -1238,7 +1254,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let datasync = fsync_flags & 0x1 != 0;
 
         match self.fs.fsyncdir(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             datasync,
             fh.into(),
@@ -1275,10 +1291,11 @@ impl<F: FileSystem + Sync> Server<F> {
     fn access(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        match self
-            .fs
-            .access(Context::from(in_header), in_header.nodeid.into(), mask)
-        {
+        match self.fs.access(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+            mask,
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -1306,12 +1323,12 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
-        let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+        let extensions = self.get_extensions(options, name.len(), buf.as_slice())?;
 
         let kill_priv = open_flags & OPEN_KILL_SUIDGID != 0;
 
         match self.fs.create(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             bytes_to_cstr(name)?,
             mode,
@@ -1328,7 +1345,7 @@ impl<F: FileSystem + Sync> Server<F> {
                     attr_valid: entry.attr_timeout.as_secs(),
                     entry_valid_nsec: entry.entry_timeout.subsec_nanos(),
                     attr_valid_nsec: entry.attr_timeout.subsec_nanos(),
-                    attr: Attr::with_flags(entry.attr, entry.attr_flags),
+                    attr: Attr::with_flags(entry.attr, entry.attr_flags, &self.fs),
                 };
                 let open_out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
@@ -1421,7 +1438,8 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        self.fs.batch_forget(Context::from(in_header), requests);
+        self.fs
+            .batch_forget(Context::from_fuse(in_header, &self.fs), requests);
 
         // No reply for forget messages.
         Ok(0)
@@ -1437,7 +1455,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.fallocate(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             mode,
@@ -1455,7 +1473,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.lseek(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh.into(),
             offset,
@@ -1483,7 +1501,7 @@ impl<F: FileSystem + Sync> Server<F> {
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
         match self.fs.copyfilerange(
-            Context::from(in_header),
+            Context::from_fuse(in_header, &self.fs),
             in_header.nodeid.into(),
             fh_in.into(),
             off_in,
@@ -1506,10 +1524,10 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 
     fn syncfs(&self, in_header: InHeader, w: Writer) -> Result<usize> {
-        match self
-            .fs
-            .syncfs(Context::from(in_header), in_header.nodeid.into())
-        {
+        match self.fs.syncfs(
+            Context::from_fuse(in_header, &self.fs),
+            in_header.nodeid.into(),
+        ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -1522,6 +1540,139 @@ impl<F: FileSystem + Sync> Server<F> {
             .err()
             .unwrap_or_else(|| panic!("unsupported operation"));
         reply_error(e, in_header.unique, w)
+    }
+
+    fn add_dirent(
+        &self,
+        cursor: &mut Writer,
+        max: usize,
+        d: DirEntry,
+        entry: Option<Entry>,
+    ) -> io::Result<usize> {
+        // Strip the trailing '\0'.
+        let name = d.name.to_bytes();
+        if name.len() > u32::MAX as usize {
+            return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
+        }
+
+        let dirent_len = size_of::<Dirent>()
+            .checked_add(name.len())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+
+        // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
+        // an overflow then this dirent cannot be properly padded.
+        let padded_dirent_len = dirent_len
+            .checked_add(7)
+            .map(|l| l & !7)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+
+        let total_len = if entry.is_some() {
+            padded_dirent_len
+                .checked_add(size_of::<EntryOut>())
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?
+        } else {
+            padded_dirent_len
+        };
+
+        if max < total_len {
+            Ok(0)
+        } else {
+            if let Some(entry) = entry {
+                cursor.write_all(entry.into_fuse(&self.fs).as_slice())?;
+            }
+
+            let dirent = Dirent {
+                ino: d.ino,
+                off: d.offset,
+                namelen: name.len() as u32,
+                type_: d.type_,
+            };
+
+            cursor.write_all(dirent.as_slice())?;
+            cursor.write_all(name)?;
+
+            // We know that `dirent_len` <= `padded_dirent_len` due to the check above
+            // so there's no need for checked arithmetic.
+            let padding = padded_dirent_len - dirent_len;
+            if padding > 0 {
+                cursor.write_all(&DIRENT_PADDING[..padding])?;
+            }
+
+            Ok(total_len)
+        }
+    }
+
+    fn get_extensions(
+        &self,
+        options: FsOptions,
+        skip: usize,
+        request_bytes: &[u8],
+    ) -> Result<Extensions> {
+        let mut extensions = Extensions::default();
+
+        if !(options.contains(FsOptions::SECURITY_CTX)
+            || options.contains(FsOptions::CREATE_SUPP_GROUP))
+        {
+            return Ok(extensions);
+        }
+
+        // It's not guaranty to receive an extension even if it's supported by the guest kernel
+        if request_bytes.len() < skip {
+            return Err(Error::DecodeMessage(einval()));
+        }
+
+        // We need to track if a SecCtx was received, because it's valid
+        // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
+        let mut secctx_received = false;
+
+        let mut buf = &request_bytes[skip..];
+        while !buf.is_empty() {
+            let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
+
+            let extension_size = (extension_header.size as usize)
+                .checked_sub(size_of::<ExtHeader>())
+                .ok_or(Error::InvalidHeaderLength)?;
+
+            let (current_extension_bytes, next_extension_bytes) =
+                remaining_bytes.split_at(extension_size);
+
+            let ext_type = ExtType::try_from(extension_header.ext_type)
+                .map_err(|_| Error::DecodeMessage(einval()))?;
+
+            match ext_type {
+                ExtType::SecCtx(nr_secctx) => {
+                    if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
+                        return Err(Error::DecodeMessage(einval()));
+                    }
+
+                    secctx_received = true;
+                    extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
+                    debug!("Extension received: {} SecCtx", nr_secctx);
+                }
+                ExtType::SupGroups => {
+                    if !options.contains(FsOptions::CREATE_SUPP_GROUP)
+                        || extensions.sup_gid.is_some()
+                    {
+                        return Err(Error::DecodeMessage(einval()));
+                    }
+
+                    let guest_sup_gid = parse_sup_groups(current_extension_bytes)?;
+                    extensions.sup_gid = Some(self.fs.map_guest_gid(guest_sup_gid));
+                    debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
+                }
+            }
+
+            // Let's process the next extension
+            buf = next_extension_bytes;
+        }
+
+        // The SupGroup extension can be missing, since it is only sent if needed.
+        // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
+        if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
+            return Err(Error::MissingExtension);
+        }
+
+        Ok(extensions)
     }
 }
 
@@ -1634,65 +1785,6 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
 }
 
-fn add_dirent(
-    cursor: &mut Writer,
-    max: usize,
-    d: DirEntry,
-    entry: Option<Entry>,
-) -> io::Result<usize> {
-    // Strip the trailing '\0'.
-    let name = d.name.to_bytes();
-    if name.len() > u32::MAX as usize {
-        return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
-    }
-
-    let dirent_len = size_of::<Dirent>()
-        .checked_add(name.len())
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-
-    // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
-    // an overflow then this dirent cannot be properly padded.
-    let padded_dirent_len = dirent_len
-        .checked_add(7)
-        .map(|l| l & !7)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-
-    let total_len = if entry.is_some() {
-        padded_dirent_len
-            .checked_add(size_of::<EntryOut>())
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?
-    } else {
-        padded_dirent_len
-    };
-
-    if max < total_len {
-        Ok(0)
-    } else {
-        if let Some(entry) = entry {
-            cursor.write_all(EntryOut::from(entry).as_slice())?;
-        }
-
-        let dirent = Dirent {
-            ino: d.ino,
-            off: d.offset,
-            namelen: name.len() as u32,
-            type_: d.type_,
-        };
-
-        cursor.write_all(dirent.as_slice())?;
-        cursor.write_all(name)?;
-
-        // We know that `dirent_len` <= `padded_dirent_len` due to the check above
-        // so there's no need for checked arithmetic.
-        let padding = padded_dirent_len - dirent_len;
-        if padding > 0 {
-            cursor.write_all(&DIRENT_PADDING[..padding])?;
-        }
-
-        Ok(total_len)
-    }
-}
-
 fn take_object<T: ByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
     if data.len() < size_of::<T>() {
         return Err(Error::DecodeMessage(einval()));
@@ -1745,7 +1837,7 @@ fn parse_security_context(nr_secctx: u32, data: &[u8]) -> Result<Option<SecConte
     Ok(Some(fuse_secctx))
 }
 
-fn parse_sup_groups(data: &[u8]) -> Result<u32> {
+fn parse_sup_groups(data: &[u8]) -> Result<GuestGid> {
     let (group_header, group_id_bytes) = take_object::<SuppGroups>(data)?;
 
     // The FUSE extension allows sending several group IDs, but currently the guest
@@ -1755,70 +1847,5 @@ fn parse_sup_groups(data: &[u8]) -> Result<u32> {
     }
 
     let (gid, _) = take_object::<u32>(group_id_bytes)?;
-    Ok(gid)
-}
-
-fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Result<Extensions> {
-    let mut extensions = Extensions::default();
-
-    if !(options.contains(FsOptions::SECURITY_CTX)
-        || options.contains(FsOptions::CREATE_SUPP_GROUP))
-    {
-        return Ok(extensions);
-    }
-
-    // It's not guaranty to receive an extension even if it's supported by the guest kernel
-    if request_bytes.len() < skip {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // We need to track if a SecCtx was received, because it's valid
-    // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
-    let mut secctx_received = false;
-
-    let mut buf = &request_bytes[skip..];
-    while !buf.is_empty() {
-        let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
-
-        let extension_size = (extension_header.size as usize)
-            .checked_sub(size_of::<ExtHeader>())
-            .ok_or(Error::InvalidHeaderLength)?;
-
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
-
-        let ext_type = ExtType::try_from(extension_header.ext_type)
-            .map_err(|_| Error::DecodeMessage(einval()))?;
-
-        match ext_type {
-            ExtType::SecCtx(nr_secctx) => {
-                if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                secctx_received = true;
-                extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
-                debug!("Extension received: {} SecCtx", nr_secctx);
-            }
-            ExtType::SupGroups => {
-                if !options.contains(FsOptions::CREATE_SUPP_GROUP) || extensions.sup_gid.is_some() {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                extensions.sup_gid = parse_sup_groups(current_extension_bytes)?.into();
-                debug!("Extension received: SupGroups({:?})", extensions.sup_gid);
-            }
-        }
-
-        // Let's process the next extension
-        buf = next_extension_bytes;
-    }
-
-    // The SupGroup extension can be missing, since it is only sent if needed.
-    // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
-    if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
-        return Err(Error::MissingExtension);
-    }
-
-    Ok(extensions)
+    Ok(gid.into())
 }
