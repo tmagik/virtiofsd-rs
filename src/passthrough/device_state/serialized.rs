@@ -16,10 +16,13 @@ use serde::{Deserialize, Serialize};
 pub(super) enum PassthroughFs {
     /// Initial version
     V1(PassthroughFsV1),
+
+    /// V2: Add field `NegotiatedOptsV2.owner_uid_gid_extension`
+    V2(PassthroughFsV2),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct PassthroughFsV1 {
+pub(super) struct PassthroughFsBase {
     /// List of all looked up inodes
     pub(super) inodes: Vec<Inode>,
     /// Next free index for inode IDs
@@ -29,20 +32,48 @@ pub(super) struct PassthroughFsV1 {
     pub(super) handles: Vec<Handle>,
     /// Next free index for handle IDs
     pub(super) next_handle: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PassthroughFsV1 {
+    pub(super) base: PassthroughFsBase,
 
     /// Remember which options have been negotiated during INIT
-    pub(super) negotiated_opts: NegotiatedOpts,
+    pub(super) negotiated_opts: NegotiatedOptsV1,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PassthroughFsV2 {
+    pub(super) base: PassthroughFsBase,
+
+    /// Remember which options have been negotiated during INIT
+    pub(super) negotiated_opts: NegotiatedOptsV2,
 }
 
 /// Options that can be negotiated during INIT, i.e. ones for which we must remember whether we
 /// have enabled them after negotiating with the guest
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct NegotiatedOpts {
+pub(super) struct NegotiatedOptsV1 {
     pub(super) writeback: bool,
     pub(super) announce_submounts: bool,
     pub(super) posix_acl: bool,
     pub(super) sup_group_extension: bool,
+}
+
+/// Extended version of `NegotiatedOptsV1`.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct NegotiatedOptsV2 {
+    pub(super) v1: NegotiatedOptsV1,
     pub(super) owner_uid_gid_extension: bool,
+}
+
+impl From<NegotiatedOptsV1> for NegotiatedOptsV2 {
+    fn from(v1: NegotiatedOptsV1) -> Self {
+        NegotiatedOptsV2 {
+            v1,
+            ..Default::default()
+        }
+    }
 }
 
 /// Serializable data for an inode that has been looked up

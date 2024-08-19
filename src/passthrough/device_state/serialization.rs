@@ -30,7 +30,7 @@ impl TryFrom<serialized::PassthroughFs> for Vec<u8> {
     }
 }
 
-impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
+impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV2 {
     type Error = io::Error;
 
     /// Serialize `fs`, assuming it has been prepared for serialization (i.e. all inodes must have
@@ -73,26 +73,30 @@ impl TryFrom<&PassthroughFs> for serialized::PassthroughFsV1 {
             .map(|(handle, data)| (*handle, data.as_ref()).into())
             .collect();
 
-        Ok(serialized::PassthroughFsV1 {
-            inodes,
-            next_inode: fs.next_inode.load(Ordering::Relaxed),
+        Ok(serialized::PassthroughFsV2 {
+            base: serialized::PassthroughFsBase {
+                inodes,
+                next_inode: fs.next_inode.load(Ordering::Relaxed),
 
-            handles,
-            next_handle: fs.next_handle.load(Ordering::Relaxed),
+                handles,
+                next_handle: fs.next_handle.load(Ordering::Relaxed),
+            },
 
             negotiated_opts: fs.into(),
         })
     }
 }
 
-impl From<&PassthroughFs> for serialized::NegotiatedOpts {
+impl From<&PassthroughFs> for serialized::NegotiatedOptsV2 {
     /// Serialize the options we have negotiated with the guest
     fn from(fs: &PassthroughFs) -> Self {
-        serialized::NegotiatedOpts {
-            writeback: fs.writeback.load(Ordering::Relaxed),
-            announce_submounts: fs.announce_submounts.load(Ordering::Relaxed),
-            posix_acl: fs.posix_acl.load(Ordering::Relaxed),
-            sup_group_extension: fs.sup_group_extension.load(Ordering::Relaxed),
+        serialized::NegotiatedOptsV2 {
+            v1: serialized::NegotiatedOptsV1 {
+                writeback: fs.writeback.load(Ordering::Relaxed),
+                announce_submounts: fs.announce_submounts.load(Ordering::Relaxed),
+                posix_acl: fs.posix_acl.load(Ordering::Relaxed),
+                sup_group_extension: fs.sup_group_extension.load(Ordering::Relaxed),
+            },
             owner_uid_gid_extension: fs.owner_uid_gid_extension.load(Ordering::Relaxed),
         }
     }

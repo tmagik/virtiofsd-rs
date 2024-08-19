@@ -32,12 +32,16 @@ impl TryFrom<Vec<u8>> for serialized::PassthroughFs {
     }
 }
 
-impl serialized::PassthroughFsV1 {
-    /// Apply the state represented in `self: PassthroughFsV1` to the given actual filesystem state
+impl serialized::PassthroughFsBase {
+    /// Apply the state represented in `self: PassthroughFsBase` to the given actual filesystem state
     /// `fs: &PassthroughFs` (i.e. restore the inode store, open handles, etc.)
-    pub(super) fn apply(mut self, fs: &PassthroughFs) -> io::Result<()> {
+    fn apply<O: Into<serialized::NegotiatedOptsV2>>(
+        mut self,
+        fs: &PassthroughFs,
+        opts: O,
+    ) -> io::Result<()> {
         // Apply options as negotiated with the guest on the source
-        self.negotiated_opts.apply(fs)?;
+        opts.into().apply(fs)?;
 
         fs.inodes.clear();
 
@@ -83,7 +87,23 @@ impl serialized::PassthroughFsV1 {
     }
 }
 
-impl serialized::NegotiatedOpts {
+impl serialized::PassthroughFsV1 {
+    /// Apply the state represented in `self: PassthroughFsV1` to the given actual filesystem state
+    /// `fs: &PassthroughFs` (i.e. restore the inode store, open handles, etc.)
+    pub(super) fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
+        self.base.apply(fs, self.negotiated_opts)
+    }
+}
+
+impl serialized::PassthroughFsV2 {
+    /// Apply the state represented in `self: PassthroughFsV2` to the given actual filesystem state
+    /// `fs: &PassthroughFs` (i.e. restore the inode store, open handles, etc.)
+    pub(super) fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
+        self.base.apply(fs, self.negotiated_opts)
+    }
+}
+
+impl serialized::NegotiatedOptsV1 {
     /// Apply the options negotiated with the guest on the source side to `fs`'s configuration
     fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
         if !fs.cfg.writeback && self.writeback {
@@ -124,10 +144,39 @@ impl serialized::NegotiatedOpts {
         fs.sup_group_extension
             .store(self.sup_group_extension, Ordering::Relaxed);
 
+        Ok(())
+    }
+}
+
+impl Default for serialized::NegotiatedOptsV1 {
+    fn default() -> Self {
+        serialized::NegotiatedOptsV1 {
+            writeback: false,
+            announce_submounts: false,
+            posix_acl: false,
+            sup_group_extension: false,
+        }
+    }
+}
+
+impl serialized::NegotiatedOptsV2 {
+    /// Apply the options negotiated with the guest on the source side to `fs`'s configuration
+    fn apply(self, fs: &PassthroughFs) -> io::Result<()> {
+        self.v1.apply(fs)?;
+
         fs.owner_uid_gid_extension
             .store(self.owner_uid_gid_extension, Ordering::Relaxed);
 
         Ok(())
+    }
+}
+
+impl Default for serialized::NegotiatedOptsV2 {
+    fn default() -> Self {
+        serialized::NegotiatedOptsV2 {
+            v1: serialized::NegotiatedOptsV1::default(),
+            owner_uid_gid_extension: false,
+        }
     }
 }
 
