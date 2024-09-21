@@ -50,20 +50,14 @@ use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
 const QUEUE_SIZE: usize = 32768;
-// The spec allows for multiple request queues. We currently only support one.
-const REQUEST_QUEUES: u32 = 1;
-// In addition to the request queue there is one high-prio queue.
-// Since VIRTIO_FS_F_NOTIFICATION is not advertised we do not have a
-// notification queue.
-const NUM_QUEUES: usize = REQUEST_QUEUES as usize + 1;
 
 type LoggedMemory = GuestMemoryMmap<BitmapMmapRegion>;
 type LoggedMemoryAtomic = GuestMemoryAtomic<LoggedMemory>;
 
 // The guest queued an available buffer for the high priority queue.
-const HIPRIO_QUEUE_EVENT: u16 = 0;
+const HIPRIO_QUEUE_EVENT: usize = 0;
 // The guest queued an available buffer for the request queue.
-const REQ_QUEUE_EVENT: u16 = 1;
+const REQ_QUEUE_EVENT_BASE: usize = 1;
 
 const MAX_TAG_LEN: usize = 36;
 
@@ -314,18 +308,18 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
         &self,
         device_event: u16,
         vrings: &[VringMutex<LoggedMemoryAtomic>],
+        thread_id: usize,
     ) -> VhostUserBackendResult<()> {
-        let idx = match device_event {
-            HIPRIO_QUEUE_EVENT => {
-                debug!("HIPRIO_QUEUE_EVENT");
-                0
-            }
-            REQ_QUEUE_EVENT => {
-                debug!("QUEUE_EVENT");
-                1
-            }
-            _ => return Err(Error::HandleEventUnknownEvent.into()),
-        };
+        let idx = device_event as usize;
+        if idx >= vrings.len() {
+            return Err(Error::HandleEventUnknownEvent.into());
+        }
+
+        if thread_id == HIPRIO_QUEUE_EVENT {
+            debug!("HIPRIO_QUEUE_EVENT");
+        } else {
+            debug!("QUEUE_EVENT[{}]", thread_id - REQ_QUEUE_EVENT_BASE);
+        }
 
         if self.event_idx {
             // vm-virtio's Queue implementation only checks avail_index
@@ -354,18 +348,18 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
         &self,
         device_event: u16,
         vrings: &[VringMutex<LoggedMemoryAtomic>],
+        thread_id: usize,
     ) -> VhostUserBackendResult<()> {
-        let mut vring_state = match device_event {
-            HIPRIO_QUEUE_EVENT => {
-                debug!("HIPRIO_QUEUE_EVENT");
-                vrings[0].get_mut()
-            }
-            REQ_QUEUE_EVENT => {
-                debug!("QUEUE_EVENT");
-                vrings[1].get_mut()
-            }
-            _ => return Err(Error::HandleEventUnknownEvent.into()),
+        let Some(vring) = vrings.get(device_event as usize) else {
+            return Err(Error::HandleEventUnknownEvent.into());
         };
+        let mut vring_state = vring.get_mut();
+
+        if thread_id == HIPRIO_QUEUE_EVENT {
+            debug!("HIPRIO_QUEUE_EVENT");
+        } else {
+            debug!("QUEUE_EVENT[{}]", thread_id - REQ_QUEUE_EVENT_BASE);
+        }
 
         if self.event_idx {
             // vm-virtio's Queue implementation only checks avail_index
@@ -421,16 +415,18 @@ struct VhostUserFsBackend<F: FileSystem + SerializableFileSystem + Send + Sync +
     premigration_thread: Mutex<Option<PremigrationThread>>,
     migration_thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
     tag: Option<String>,
+    num_request_queues: usize,
 }
 
 impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
-    fn new(fs: F, thread_pool_size: usize, tag: Option<String>) -> Result<Self> {
+    fn new(fs: F, thread_pool_size: usize, tag: Option<String>, num_request_queues: usize) -> Result<Self> {
         let thread = RwLock::new(VhostUserFsThread::new(fs, thread_pool_size)?);
         Ok(VhostUserFsBackend {
             thread,
             premigration_thread: None.into(),
             migration_thread: None.into(),
             tag,
+            num_request_queues,
         })
     }
 }
@@ -442,7 +438,12 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
     type Vring = VringMutex<LoggedMemoryAtomic>;
 
     fn num_queues(&self) -> usize {
-        NUM_QUEUES
+        self.num_request_queues + 1
+    }
+
+    fn queues_per_thread(&self) -> Vec<u64> {
+        // TODO: Should we really implicitly have an own thread for the high priority queue?
+        (0..self.num_queues()).map(|i| 1u64 << i).collect()
     }
 
     fn max_queue_size(&self) -> usize {
@@ -489,7 +490,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
 
         let config = VirtioFsConfig {
             tag: fixed_len_tag,
-            num_request_queues: Le32::from(REQUEST_QUEUES),
+            num_request_queues: Le32::from(self.num_request_queues as u32),
         };
 
         let offset = offset as usize;
@@ -549,7 +550,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
         device_event: u16,
         evset: EventSet,
         vrings: &[VringMutex<LoggedMemoryAtomic>],
-        _thread_id: usize,
+        thread_id: usize,
     ) -> VhostUserBackendResult<()> {
         if evset != EventSet::IN {
             return Err(Error::HandleEventNotEpollIn.into());
@@ -558,9 +559,9 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
         let thread = self.thread.read().unwrap();
 
         if thread.pool.is_some() {
-            thread.handle_event_pool(device_event, vrings)
+            thread.handle_event_pool(device_event, vrings, thread_id)
         } else {
-            thread.handle_event_serial(device_event, vrings)
+            thread.handle_event_serial(device_event, vrings, thread_id)
         }
     }
 
@@ -787,6 +788,10 @@ struct Opt {
     /// Maximum thread pool size. A value of "0" disables the pool
     #[arg(long, default_value = "0")]
     thread_pool_size: usize,
+
+    /// Number of request queues (each handled by a separate thread, TODO)
+    #[arg(long, default_value = "1")]
+    num_request_queues: usize,
 
     /// Enable support for extended attributes
     #[arg(long)]
@@ -1437,7 +1442,7 @@ fn main() {
     };
 
     let fs_backend = Arc::new(
-        VhostUserFsBackend::new(fs, thread_pool_size, opt.tag).unwrap_or_else(|error| {
+        VhostUserFsBackend::new(fs, thread_pool_size, opt.tag, opt.num_request_queues).unwrap_or_else(|error| {
             error!("Error creating vhost-user backend: {}", error);
             process::exit(1)
         }),
