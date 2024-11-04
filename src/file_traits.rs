@@ -85,6 +85,15 @@ macro_rules! volatile_impl {
                     return Ok(0);
                 }
 
+                // prefault
+                for buf in iovecs.iter() {
+                    for ofs in (0..buf.iov_len).step_by(4096) {
+                        let ptr = unsafe { (buf.iov_base as *mut u8).add(ofs) };
+                        let x = unsafe { *ptr };
+                        unsafe { std::ptr::write_volatile(ptr, x) };
+                    }
+                }
+
                 // SAFETY: Safe because only bytes inside the buffers are
                 // accessed and the kernel is expected to handle arbitrary
                 // memory for I/O. The pointers into the slice are valid since
@@ -133,6 +142,14 @@ macro_rules! volatile_impl {
 
                 if iovecs.is_empty() {
                     return Ok(0);
+                }
+
+                // prefault
+                for buf in iovecs.iter() {
+                    for ofs in (0..buf.iov_len).step_by(4096) {
+                        let ptr = unsafe { (buf.iov_base as *const u8).add(ofs) };
+                        let _ = unsafe { std::ptr::read_volatile(ptr) };
+                    }
                 }
 
                 // SAFETY: Each `libc::iovec` element is created from a
