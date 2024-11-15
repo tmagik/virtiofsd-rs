@@ -43,3 +43,7 @@ syslog = "6.1"
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+virtio-bindings = { path = "virtio-bindings" }
+virtio-queue = { path = "virtio-queue" }
