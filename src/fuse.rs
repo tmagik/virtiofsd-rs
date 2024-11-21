@@ -5,9 +5,9 @@
 use std::convert::TryFrom;
 use std::mem;
 
+use crate::descriptor_utils::PaddedByteValued;
 use crate::macros::enum_value;
 use bitflags::bitflags;
-use vm_memory::ByteValued;
 
 /// Version number of this interface.
 pub const KERNEL_VERSION: u32 = 7;
@@ -600,7 +600,7 @@ pub struct Attr {
     pub blksize: u32,
     pub flags: u32,
 }
-unsafe impl ByteValued for Attr {}
+unsafe impl PaddedByteValued for Attr {}
 
 impl From<libc::stat64> for Attr {
     fn from(st: libc::stat64) -> Attr {
@@ -645,7 +645,7 @@ pub struct Kstatfs {
     pub padding: u32,
     pub spare: [u32; 6],
 }
-unsafe impl ByteValued for Kstatfs {}
+unsafe impl PaddedByteValued for Kstatfs {}
 
 impl From<libc::statvfs64> for Kstatfs {
     fn from(st: libc::statvfs64) -> Self {
@@ -671,7 +671,7 @@ pub struct FileLock {
     pub type_: u32,
     pub pid: u32, /* tgid */
 }
-unsafe impl ByteValued for FileLock {}
+unsafe impl PaddedByteValued for FileLock {}
 
 enum_value! {
     #[derive(Debug, Copy, Clone)]
@@ -751,14 +751,14 @@ pub struct EntryOut {
     pub attr_valid_nsec: u32,
     pub attr: Attr,
 }
-unsafe impl ByteValued for EntryOut {}
+unsafe impl PaddedByteValued for EntryOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct ForgetIn {
     pub nlookup: u64,
 }
-unsafe impl ByteValued for ForgetIn {}
+unsafe impl PaddedByteValued for ForgetIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -766,7 +766,7 @@ pub struct ForgetOne {
     pub nodeid: u64,
     pub nlookup: u64,
 }
-unsafe impl ByteValued for ForgetOne {}
+unsafe impl PaddedByteValued for ForgetOne {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -774,7 +774,7 @@ pub struct BatchForgetIn {
     pub count: u32,
     pub dummy: u32,
 }
-unsafe impl ByteValued for BatchForgetIn {}
+unsafe impl PaddedByteValued for BatchForgetIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -783,7 +783,7 @@ pub struct GetattrIn {
     pub dummy: u32,
     pub fh: u64,
 }
-unsafe impl ByteValued for GetattrIn {}
+unsafe impl PaddedByteValued for GetattrIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -793,7 +793,7 @@ pub struct AttrOut {
     pub dummy: u32,
     pub attr: Attr,
 }
-unsafe impl ByteValued for AttrOut {}
+unsafe impl PaddedByteValued for AttrOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -803,7 +803,7 @@ pub struct MknodIn {
     pub umask: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for MknodIn {}
+unsafe impl PaddedByteValued for MknodIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -811,14 +811,14 @@ pub struct MkdirIn {
     pub mode: u32,
     pub umask: u32,
 }
-unsafe impl ByteValued for MkdirIn {}
+unsafe impl PaddedByteValued for MkdirIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct RenameIn {
     pub newdir: u64,
 }
-unsafe impl ByteValued for RenameIn {}
+unsafe impl PaddedByteValued for RenameIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -827,14 +827,14 @@ pub struct Rename2In {
     pub flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for Rename2In {}
+unsafe impl PaddedByteValued for Rename2In {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct LinkIn {
     pub oldnodeid: u64,
 }
-unsafe impl ByteValued for LinkIn {}
+unsafe impl PaddedByteValued for LinkIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -856,7 +856,7 @@ pub struct SetattrIn {
     pub gid: u32,
     pub unused5: u32,
 }
-unsafe impl ByteValued for SetattrIn {}
+unsafe impl PaddedByteValued for SetattrIn {}
 
 impl From<SetattrIn> for libc::stat64 {
     fn from(sai: SetattrIn) -> libc::stat64 {
@@ -882,7 +882,7 @@ pub struct OpenIn {
     pub flags: u32,
     pub open_flags: u32,
 }
-unsafe impl ByteValued for OpenIn {}
+unsafe impl PaddedByteValued for OpenIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -892,7 +892,7 @@ pub struct CreateIn {
     pub umask: u32,
     pub open_flags: u32,
 }
-unsafe impl ByteValued for CreateIn {}
+unsafe impl PaddedByteValued for CreateIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -901,7 +901,7 @@ pub struct OpenOut {
     pub open_flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for OpenOut {}
+unsafe impl PaddedByteValued for OpenOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -911,7 +911,7 @@ pub struct ReleaseIn {
     pub release_flags: u32,
     pub lock_owner: u64,
 }
-unsafe impl ByteValued for ReleaseIn {}
+unsafe impl PaddedByteValued for ReleaseIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -921,7 +921,7 @@ pub struct FlushIn {
     pub padding: u32,
     pub lock_owner: u64,
 }
-unsafe impl ByteValued for FlushIn {}
+unsafe impl PaddedByteValued for FlushIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -934,7 +934,7 @@ pub struct ReadIn {
     pub flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for ReadIn {}
+unsafe impl PaddedByteValued for ReadIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -947,7 +947,7 @@ pub struct WriteIn {
     pub flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for WriteIn {}
+unsafe impl PaddedByteValued for WriteIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -955,14 +955,14 @@ pub struct WriteOut {
     pub size: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for WriteOut {}
+unsafe impl PaddedByteValued for WriteOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct StatfsOut {
     pub st: Kstatfs,
 }
-unsafe impl ByteValued for StatfsOut {}
+unsafe impl PaddedByteValued for StatfsOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -971,7 +971,7 @@ pub struct FsyncIn {
     pub fsync_flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for FsyncIn {}
+unsafe impl PaddedByteValued for FsyncIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -981,7 +981,7 @@ pub struct SetxattrIn {
     pub setxattr_flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for SetxattrIn {}
+unsafe impl PaddedByteValued for SetxattrIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -989,7 +989,7 @@ pub struct SetxattrInCompat {
     pub size: u32,
     pub flags: u32,
 }
-unsafe impl ByteValued for SetxattrInCompat {}
+unsafe impl PaddedByteValued for SetxattrInCompat {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -997,7 +997,7 @@ pub struct GetxattrIn {
     pub size: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for GetxattrIn {}
+unsafe impl PaddedByteValued for GetxattrIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1005,7 +1005,7 @@ pub struct GetxattrOut {
     pub size: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for GetxattrOut {}
+unsafe impl PaddedByteValued for GetxattrOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1016,14 +1016,14 @@ pub struct LkIn {
     pub lk_flags: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for LkIn {}
+unsafe impl PaddedByteValued for LkIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct LkOut {
     pub lk: FileLock,
 }
-unsafe impl ByteValued for LkOut {}
+unsafe impl PaddedByteValued for LkOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1031,7 +1031,7 @@ pub struct AccessIn {
     pub mask: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for AccessIn {}
+unsafe impl PaddedByteValued for AccessIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1041,7 +1041,7 @@ pub struct InitInCompat {
     pub max_readahead: u32,
     pub flags: u32,
 }
-unsafe impl ByteValued for InitInCompat {}
+unsafe impl PaddedByteValued for InitInCompat {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1049,7 +1049,7 @@ pub struct InitInExt {
     pub flags2: u32,
     pub unused: [u32; 11],
 }
-unsafe impl ByteValued for InitInExt {}
+unsafe impl PaddedByteValued for InitInExt {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1067,14 +1067,14 @@ pub struct InitOut {
     pub flags2: u32,
     pub unused: [u32; 7],
 }
-unsafe impl ByteValued for InitOut {}
+unsafe impl PaddedByteValued for InitOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct InterruptIn {
     pub unique: u64,
 }
-unsafe impl ByteValued for InterruptIn {}
+unsafe impl PaddedByteValued for InterruptIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1083,14 +1083,14 @@ pub struct BmapIn {
     pub blocksize: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for BmapIn {}
+unsafe impl PaddedByteValued for BmapIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct BmapOut {
     pub block: u64,
 }
-unsafe impl ByteValued for BmapOut {}
+unsafe impl PaddedByteValued for BmapOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1102,7 +1102,7 @@ pub struct IoctlIn {
     pub in_size: u32,
     pub out_size: u32,
 }
-unsafe impl ByteValued for IoctlIn {}
+unsafe impl PaddedByteValued for IoctlIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1110,7 +1110,7 @@ pub struct IoctlIovec {
     pub base: u64,
     pub len: u64,
 }
-unsafe impl ByteValued for IoctlIovec {}
+unsafe impl PaddedByteValued for IoctlIovec {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1120,7 +1120,7 @@ pub struct IoctlOut {
     pub in_iovs: u32,
     pub out_iovs: u32,
 }
-unsafe impl ByteValued for IoctlOut {}
+unsafe impl PaddedByteValued for IoctlOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1130,7 +1130,7 @@ pub struct PollIn {
     pub flags: u32,
     pub events: u32,
 }
-unsafe impl ByteValued for PollIn {}
+unsafe impl PaddedByteValued for PollIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1138,14 +1138,14 @@ pub struct PollOut {
     pub revents: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for PollOut {}
+unsafe impl PaddedByteValued for PollOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct NotifyPollWakeupOut {
     pub kh: u64,
 }
-unsafe impl ByteValued for NotifyPollWakeupOut {}
+unsafe impl PaddedByteValued for NotifyPollWakeupOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1156,7 +1156,7 @@ pub struct FallocateIn {
     pub mode: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for FallocateIn {}
+unsafe impl PaddedByteValued for FallocateIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1171,7 +1171,7 @@ pub struct InHeader {
     pub total_extlen: u16, // length of extensions in 8-byte units
     pub padding: u16,
 }
-unsafe impl ByteValued for InHeader {}
+unsafe impl PaddedByteValued for InHeader {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1180,7 +1180,7 @@ pub struct OutHeader {
     pub error: i32,
     pub unique: u64,
 }
-unsafe impl ByteValued for OutHeader {}
+unsafe impl PaddedByteValued for OutHeader {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1191,7 +1191,7 @@ pub struct Dirent {
     pub type_: u32,
     // char name[];
 }
-unsafe impl ByteValued for Dirent {}
+unsafe impl PaddedByteValued for Dirent {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1199,7 +1199,7 @@ pub struct Direntplus {
     pub entry_out: EntryOut,
     pub dirent: Dirent,
 }
-unsafe impl ByteValued for Direntplus {}
+unsafe impl PaddedByteValued for Direntplus {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1208,7 +1208,7 @@ pub struct NotifyInvalInodeOut {
     pub off: i64,
     pub len: i64,
 }
-unsafe impl ByteValued for NotifyInvalInodeOut {}
+unsafe impl PaddedByteValued for NotifyInvalInodeOut {}
 
 const FUSE_EXPIRE_ONLY: u32 = 1 << 0;
 bitflags! {
@@ -1224,7 +1224,7 @@ pub struct NotifyInvalEntryOut {
     pub namelen: u32,
     pub flags: u32,
 }
-unsafe impl ByteValued for NotifyInvalEntryOut {}
+unsafe impl PaddedByteValued for NotifyInvalEntryOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1234,7 +1234,7 @@ pub struct NotifyDeleteOut {
     pub namelen: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for NotifyDeleteOut {}
+unsafe impl PaddedByteValued for NotifyDeleteOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1244,7 +1244,7 @@ pub struct NotifyStoreOut {
     pub size: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for NotifyStoreOut {}
+unsafe impl PaddedByteValued for NotifyStoreOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1255,7 +1255,7 @@ pub struct Notify_Retrieve_Out {
     pub size: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for Notify_Retrieve_Out {}
+unsafe impl PaddedByteValued for Notify_Retrieve_Out {}
 
 /* Matches the size of fuse_write_in */
 #[repr(C)]
@@ -1268,7 +1268,7 @@ pub struct NotifyRetrieveIn {
     pub dummy3: u64,
     pub dummy4: u64,
 }
-unsafe impl ByteValued for NotifyRetrieveIn {}
+unsafe impl PaddedByteValued for NotifyRetrieveIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1278,14 +1278,14 @@ pub struct LseekIn {
     pub whence: u32,
     pub padding: u32,
 }
-unsafe impl ByteValued for LseekIn {}
+unsafe impl PaddedByteValued for LseekIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct LseekOut {
     pub offset: u64,
 }
-unsafe impl ByteValued for LseekOut {}
+unsafe impl PaddedByteValued for LseekOut {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1298,7 +1298,7 @@ pub struct CopyfilerangeIn {
     pub len: u64,
     pub flags: u64,
 }
-unsafe impl ByteValued for CopyfilerangeIn {}
+unsafe impl PaddedByteValued for CopyfilerangeIn {}
 
 const SETUPMAPPING_FLAG_WRITE: u64 = 1 << 0;
 const SETUPMAPPING_FLAG_READ: u64 = 1 << 1;
@@ -1320,7 +1320,7 @@ pub struct SetupmappingIn {
     pub moffset: u64,
 }
 
-unsafe impl ByteValued for SetupmappingIn {}
+unsafe impl PaddedByteValued for SetupmappingIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1328,7 +1328,7 @@ pub struct RemovemappingIn {
     pub count: u32,
 }
 
-unsafe impl ByteValued for RemovemappingIn {}
+unsafe impl PaddedByteValued for RemovemappingIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1337,7 +1337,7 @@ pub struct RemovemappingOne {
     pub len: u64,
 }
 
-unsafe impl ByteValued for RemovemappingOne {}
+unsafe impl PaddedByteValued for RemovemappingOne {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -1345,7 +1345,7 @@ pub struct SyncfsIn {
     pub padding: u64,
 }
 
-unsafe impl ByteValued for SyncfsIn {}
+unsafe impl PaddedByteValued for SyncfsIn {}
 
 /// Extension header
 /// `size`: total size of this extension including this header
@@ -1363,7 +1363,7 @@ pub struct ExtHeader {
 const MAX_NR_SECCTX: u32 = 31; // Maximum value of `SecctxHeader::nr_secctx`
 const EXT_SUP_GROUPS: u32 = 32;
 
-unsafe impl ByteValued for ExtHeader {}
+unsafe impl PaddedByteValued for ExtHeader {}
 
 /// Extension type
 #[derive(Debug, Copy, Clone)]
@@ -1397,7 +1397,7 @@ pub struct Secctx {
     pub padding: u32,
 }
 
-unsafe impl ByteValued for Secctx {}
+unsafe impl PaddedByteValued for Secctx {}
 
 /// Contains the information about how many `Secctx` structures are being
 /// sent and what's the total size of all security contexts (including
@@ -1409,7 +1409,7 @@ pub struct SecctxHeader {
     pub nr_secctx: u32,
 }
 
-unsafe impl ByteValued for SecctxHeader {}
+unsafe impl PaddedByteValued for SecctxHeader {}
 
 /// Supplementary groups extension
 /// `nr_groups`: number of supplementary groups
@@ -1421,4 +1421,4 @@ pub struct SuppGroups {
     // uint32_t	groups[];
 }
 
-unsafe impl ByteValued for SuppGroups {}
+unsafe impl PaddedByteValued for SuppGroups {}

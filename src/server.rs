@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::descriptor_utils::{Reader, Writer};
+use crate::descriptor_utils::{PaddedByteValued, Reader, Writer};
 use crate::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, Extensions, FileSystem, GetxattrReply,
     ListxattrReply, SecContext, SerializableFileSystem, ZeroCopyReader, ZeroCopyWriter,
@@ -13,12 +13,11 @@ use crate::{oslib, Error, Result};
 use std::convert::{TryFrom, TryInto};
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use vm_memory::ByteValued;
 
 const FUSE_BUFFER_HEADER_SIZE: u32 = 0x1000;
 const MAX_BUFFER_SIZE: u32 = 1 << 20;
@@ -600,7 +599,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 };
 
                 debug!("Replying OK, header: {:?}", out);
-                w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+                w.write_obj(out).map_err(Error::EncodeMessage)?;
                 Ok(out.len as usize)
             }
             Err(e) => reply_error(e, in_header.unique, w),
@@ -1291,9 +1290,9 @@ impl<F: FileSystem + Sync> Server<F> {
                 };
 
                 // Kind of a hack to write both structs.
-                reply_ok(
+                reply_ok_uninit(
                     Some(entry_out),
-                    Some(open_out.as_slice()),
+                    Some(open_out.as_uninit_slice()),
                     in_header.unique,
                     w,
                 )
@@ -1502,14 +1501,13 @@ fn reply_readdir(len: usize, unique: u64, mut w: Writer) -> Result<usize> {
     };
 
     debug!("Replying OK, header: {:?}", out);
-    w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
-    w.flush().map_err(Error::FlushMessage)?;
+    w.write_obj(out).map_err(Error::EncodeMessage)?;
     Ok(out.len as usize)
 }
 
-fn reply_ok<T: ByteValued>(
+fn reply_ok_uninit<T: PaddedByteValued>(
     out: Option<T>,
-    data: Option<&[u8]>,
+    data: Option<&[MaybeUninit<u8>]>,
     unique: u64,
     mut w: Writer,
 ) -> Result<usize> {
@@ -1531,19 +1529,34 @@ fn reply_ok<T: ByteValued>(
 
     debug!("Replying OK, header: {:?}", header);
 
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
+    w.write_obj(header).map_err(Error::EncodeMessage)?;
 
     if let Some(out) = out {
-        w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
+        w.write_obj(out).map_err(Error::EncodeMessage)?;
     }
 
     if let Some(data) = data {
-        w.write_all(data).map_err(Error::EncodeMessage)?;
+        w.write_all_uninit(data).map_err(Error::EncodeMessage)?;
     }
 
     debug_assert_eq!(len, w.bytes_written());
     Ok(w.bytes_written())
+}
+
+fn reply_ok<T: PaddedByteValued>(
+    out: Option<T>,
+    data: Option<&[u8]>,
+    unique: u64,
+    w: Writer,
+) -> Result<usize> {
+    // SAFETY: Safe, as `MaybeUninit<u8>` is guaranteed to have the same memory layout as `u8`.
+    let uninit = data.map(|data| {
+        let uninit = unsafe { &*(data as *const [u8] as *const [MaybeUninit<u8>]) };
+        assert_eq!(size_of_val(uninit), size_of_val(data));
+        uninit
+    });
+
+    reply_ok_uninit(out, uninit, unique, w)
 }
 
 fn strerror(error: i32) -> String {
@@ -1576,8 +1589,7 @@ fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
         header.len
     );
 
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
+    w.write_obj(header).map_err(Error::EncodeMessage)?;
 
     debug_assert_eq!(header.len as usize, w.bytes_written());
     Ok(w.bytes_written())
@@ -1624,7 +1636,7 @@ fn add_dirent(
         Ok(0)
     } else {
         if let Some(entry) = entry {
-            cursor.write_all(EntryOut::from(entry).as_slice())?;
+            cursor.write_obj(EntryOut::from(entry))?;
         }
 
         let dirent = Dirent {
@@ -1634,7 +1646,7 @@ fn add_dirent(
             type_: d.type_,
         };
 
-        cursor.write_all(dirent.as_slice())?;
+        cursor.write_obj(dirent)?;
         cursor.write_all(name)?;
 
         // We know that `dirent_len` <= `padded_dirent_len` due to the check above
@@ -1648,14 +1660,14 @@ fn add_dirent(
     }
 }
 
-fn take_object<T: ByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
+fn take_object<T: PaddedByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
     if data.len() < size_of::<T>() {
         return Err(Error::DecodeMessage(einval()));
     }
 
     let (object_bytes, remaining_bytes) = data.split_at(size_of::<T>());
-    // SAFETY: `T` implements `ByteValued` that guarantees that it is safe to instantiate
-    // `T` with random data.
+    // SAFETY: `T` implements `PaddedByteValued` that guarantees that it is safe to instantiate `T`
+    // with random data.
     let object: T = unsafe { std::ptr::read_unaligned(object_bytes.as_ptr() as *const T) };
     Ok((object, remaining_bytes))
 }

@@ -363,7 +363,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
     }
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct VirtioFsConfig {
     tag: [u8; MAX_TAG_LEN],
