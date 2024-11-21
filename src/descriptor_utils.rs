@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::{self, Display};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::mem::{size_of, MaybeUninit};
 use std::ops::Deref;
 use std::ptr::copy_nonoverlapping;
@@ -232,10 +232,10 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
     }
 
     /// Reads an object from the descriptor chain buffer.
-    pub fn read_obj<T: ByteValued>(&mut self) -> io::Result<T> {
+    pub fn read_obj<T: PaddedByteValued>(&mut self) -> io::Result<T> {
         let mut obj = MaybeUninit::<T>::uninit();
 
-        // Safe because `MaybeUninit` guarantees that the pointer is valid for
+        // Safe because `PaddedMaybeUninit` guarantees that the pointer is valid for
         // `size_of::<T>()` bytes.
         let buf = unsafe {
             ::std::slice::from_raw_parts_mut(obj.as_mut_ptr() as *mut u8, size_of::<T>())
@@ -243,7 +243,7 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
 
         self.read_exact(buf)?;
 
-        // Safe because any type that implements `ByteValued` can be considered initialized
+        // Safe because any type that implements `PaddedByteValued` can be considered initialized
         // even if it is filled with random data.
         Ok(unsafe { obj.assume_init() })
     }
@@ -364,8 +364,11 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
     }
 
     /// Writes an object to the descriptor chain buffer.
-    pub fn write_obj<T: ByteValued>(&mut self, val: T) -> io::Result<()> {
-        self.write_all(val.as_slice())
+    pub fn write_obj<T: PaddedByteValued>(&mut self, val: T) -> io::Result<()> {
+        let buf = val.as_uninit_slice();
+        // SAFETY: Safe because all uninitialized areas are padding, which the guest will treat as
+        // padding, too (guaranteed by `PaddedByteValued`).
+        unsafe { self.write_all_uninit(buf) }
     }
 
     /// Returns number of bytes available for writing.  May return an error if the combined
@@ -400,22 +403,28 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
     pub fn split_at(&mut self, offset: usize) -> Result<Writer<'a, B>> {
         self.buffer.split_at(offset).map(|buffer| Writer { buffer })
     }
-}
 
-impl<B: BitmapSlice> io::Write for Writer<'_, B> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    /// # Safety
+    /// The guest must treat any uninitialized bytes in `buf` as such.
+    unsafe fn write_uninit(&mut self, buf: &[MaybeUninit<u8>]) -> io::Result<usize> {
         self.buffer.consume(buf.len(), |bufs| {
             let mut rem = buf;
             let mut total = 0;
             for vs in bufs {
                 let copy_len = cmp::min(rem.len(), vs.len());
 
+                // SAFETY: Safe because `MaybeUninit<u8>` is guaranteed to have the same memory
+                // layout as `u8`, and `copy_nonoverlapping()` allows uninitialized memory (which
+                // will be preserved).  Our caller guarantees that all uninitialized memory will be
+                // handled as such by the guest.
+                let ptr = rem.as_ptr() as *const u8;
+
                 // SAFETY: Safe because we ensure that we do not write over the
                 // slice's bounds. The slice guard will only get dropped after
                 // the function returns. This will keep the pointer valid while
                 // writes are happening.
                 unsafe {
-                    copy_nonoverlapping(rem.as_ptr(), vs.ptr_guard_mut().as_ptr(), copy_len);
+                    copy_nonoverlapping(ptr, vs.ptr_guard_mut().as_ptr(), copy_len);
                 }
                 vs.bitmap().mark_dirty(0, copy_len);
                 rem = &rem[copy_len..];
@@ -425,9 +434,27 @@ impl<B: BitmapSlice> io::Write for Writer<'_, B> {
         })
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        // Nothing to flush since the writes go straight into the buffer.
+    /// # Safety
+    /// The guest must treat any uninitialized bytes in `buf` as such.
+    pub unsafe fn write_all_uninit(&mut self, mut buf: &[MaybeUninit<u8>]) -> io::Result<()> {
+        while !buf.is_empty() {
+            // SAFETY: Caller guarantees that uninitialized bytes in `buf` will be treated as such
+            // by the guest.
+            let written = unsafe { self.write_uninit(buf) }?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[written..];
+        }
         Ok(())
+    }
+
+    pub fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        // SAFETY: Safe because `MaybeUninit<u8>` is guaranteed to have the same memory layout as
+        // `u8`.
+        let uninit = unsafe { &*(buf as *const [u8] as *const [MaybeUninit<u8>]) };
+        // SAFETY: Safe because there is no uninitialized memory in `uninit`.
+        unsafe { self.write_all_uninit(uninit) }
     }
 }
 
@@ -436,6 +463,20 @@ pub enum DescriptorType {
     Readable,
     Writable,
 }
+
+pub unsafe trait PaddedByteValued: Copy + Send + Sync {
+    fn as_uninit_slice(&self) -> &[MaybeUninit<u8>] {
+        assert_eq!(size_of::<MaybeUninit<u8>>(), 1);
+        unsafe {
+            std::slice::from_raw_parts(
+                self as *const Self as *const MaybeUninit<u8>,
+                size_of::<Self>(),
+            )
+        }
+    }
+}
+
+unsafe impl<T: ByteValued> PaddedByteValued for T {}
 
 #[cfg(test)]
 mod tests {
