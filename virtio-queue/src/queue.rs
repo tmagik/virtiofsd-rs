@@ -10,7 +10,7 @@
 use std::mem::size_of;
 use std::num::Wrapping;
 use std::ops::Deref;
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
 
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
 
@@ -76,7 +76,7 @@ pub const MAX_QUEUE_SIZE: u16 = 32768;
 /// // The queue should not be ready after reset.
 /// assert!(!queue.ready());
 /// ```
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Queue {
     /// The maximum size in elements offered by the device.
     max_size: u16,
@@ -109,12 +109,13 @@ pub struct Queue {
     /// Guest physical address of the used ring.
     used_ring: GuestAddress,
 
+    used_vring_full: AtomicBool,
     last_notification_vring_state: Option<String>,
     first_non_notification_vring_state: Option<String>,
 }
 
 impl Queue {
-    fn generate_vq_state<M: GuestMemory>(
+    fn generate_vq_state<M: GuestMemory + ?Sized>(
         &self,
         when: &str,
         mem: &M,
@@ -122,8 +123,8 @@ impl Queue {
         used_idx: Wrapping<u16>,
         old: Wrapping<u16>,
     ) -> String {
-        let aai = self.avail_idx(mem, Ordering::Relaxed);
-        let aui = self.used_idx(mem, Ordering::Relaxed);
+        let aai = self.avail_idx2(mem);
+        let aui = self.used_idx2(mem);
 
         let avail_event_offset =
             VIRTQ_USED_RING_HEADER_SIZE + VIRTQ_USED_ELEMENT_SIZE * u64::from(self.size);
@@ -303,6 +304,71 @@ impl Queue {
             .map(Wrapping)
             .map_err(Error::GuestMemory)
     }
+
+    fn avail_idx2<M: GuestMemory + ?Sized>(&self, mem: &M) -> Option<u16> {
+        mem.load(self.avail_ring.checked_add(2)?, Ordering::Relaxed)
+            .ok()
+            .map(u16::from_le)
+    }
+
+    fn used_idx2<M: GuestMemory + ?Sized>(&self, mem: &M) -> Option<u16> {
+        mem.load(self.used_ring.checked_add(2)?, Ordering::Relaxed)
+            .ok()
+            .map(u16::from_le)
+    }
+
+    fn used_event2<M: GuestMemory + ?Sized>(&self, mem: &M) -> Option<u16> {
+        let used_event_offset =
+            VIRTQ_AVAIL_RING_HEADER_SIZE + u64::from(self.size) * VIRTQ_AVAIL_ELEMENT_SIZE;
+        mem.load(
+            self.avail_ring.checked_add(used_event_offset)?,
+            Ordering::Relaxed,
+        )
+        .ok()
+        .map(u16::from_le)
+    }
+
+    fn check_used_vring_full<M: GuestMemory + ?Sized>(&self, mem: &M) {
+        if !self.used_vring_full.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let Some(used_idx) = self.used_idx2(mem) else {
+            error!("Failed to get used_idx to check whether the vring is still full");
+            self.used_vring_full.store(false, Ordering::Relaxed);
+            return;
+        };
+
+        let Some(used_event) = self.used_event2(mem) else {
+            error!("Failed to get used_event to check whether the vring is still full");
+            self.used_vring_full.store(false, Ordering::Relaxed);
+            return;
+        };
+
+        if used_idx == used_event.wrapping_add(self.size) {
+            // still full
+            return;
+        }
+
+        if !self.used_vring_full.fetch_and(false, Ordering::Relaxed) {
+            return;
+        }
+
+        error!(
+            "virtqueue is no longer full of used buffers \
+            (used_idx={used_idx}, used_event={used_event})"
+        );
+        error!(
+            "{}",
+            self.generate_vq_state(
+                "unstalled",
+                mem,
+                Wrapping(used_event),
+                Wrapping(used_idx),
+                Wrapping(used_idx)
+            ),
+        );
+    }
 }
 
 impl<'a> QueueGuard<'a> for Queue {
@@ -327,6 +393,7 @@ impl QueueT for Queue {
             next_used: Wrapping(0),
             event_idx_enabled: false,
             num_added: Wrapping(0),
+            used_vring_full: false.into(),
             last_notification_vring_state: None,
             first_non_notification_vring_state: None,
         })
@@ -393,6 +460,9 @@ impl QueueT for Queue {
         self.next_used = Wrapping(0);
         self.num_added = Wrapping(0);
         self.event_idx_enabled = false;
+        self.used_vring_full.store(false, Ordering::Relaxed);
+        self.last_notification_vring_state.take();
+        self.first_non_notification_vring_state.take();
     }
 
     fn lock(&mut self) -> <Self as QueueGuard>::G {
@@ -459,6 +529,8 @@ impl QueueT for Queue {
     where
         M: GuestMemory + ?Sized,
     {
+        self.check_used_vring_full(mem);
+
         let addr = self
             .avail_ring
             .checked_add(2)
@@ -488,6 +560,8 @@ impl QueueT for Queue {
         head_index: u16,
         len: u32,
     ) -> Result<(), Error> {
+        self.check_used_vring_full(mem);
+
         if head_index >= self.size {
             error!(
                 "attempted to add out of bounds descriptor to used ring: {}",
@@ -581,6 +655,8 @@ impl QueueT for Queue {
             // If the virt queue is full of used buffers, something is not right.  Notify the guest
             // again, so it will hopefully clear the queue.
             if used_idx == used_event + Wrapping(self.size) {
+                self.used_vring_full.store(true, Ordering::Relaxed);
+
                 error!("virtqueue is full of used buffers");
                 error!(
                     "{}",
@@ -592,6 +668,8 @@ impl QueueT for Queue {
                 if let Some(state) = self.first_non_notification_vring_state.as_ref() {
                     error!("{}", state);
                 }
+
+                self.check_used_vring_full(mem);
             }
 
             return Ok(false);
