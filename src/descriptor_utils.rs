@@ -14,8 +14,8 @@ use vhost_user_backend::bitmap::BitmapMmapRegion;
 use virtio_queue::DescriptorChain;
 use vm_memory::bitmap::{Bitmap, BitmapSlice};
 use vm_memory::{
-    Address, ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
-    VolatileMemory, VolatileMemoryError, VolatileSlice,
+    ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
+    Permissions, VolatileMemoryError, VolatileSlice,
 };
 
 use crate::file_traits::FileReadWriteAtVolatile;
@@ -200,29 +200,29 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
         M::Target: GuestMemory + Sized,
     {
         let mut total_len: usize = 0;
-        let buffers = desc_chain
-            .readable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into reading more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len() as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
+        let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
 
-                let region = mem
-                    .find_region(desc.addr())
-                    .ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr()
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len() as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a, B>>>>()?;
+        for desc in desc_chain.readable() {
+            // Verify that summing the descriptor sizes does not overflow.
+            // This can happen if a driver tricks a device into reading more data than
+            // fits in a `usize`.
+            total_len = total_len
+                .checked_add(desc.len() as usize)
+                .ok_or(Error::DescriptorChainOverflow)?;
+
+            mem.try_access_perm(
+                desc.len() as usize,
+                desc.addr(),
+                Permissions::Read,
+                |_offset, length, in_region_addr, region| {
+                    let slice = region.get_slice(in_region_addr, length)?;
+                    buffers.push_back(slice);
+                    Ok(length)
+                },
+            )
+            .map_err(Error::GuestMemoryError)?;
+        }
+
         Ok(Reader {
             buffer: DescriptorChainConsumer {
                 buffers,
@@ -331,29 +331,28 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
         M::Target: GuestMemory + Sized,
     {
         let mut total_len: usize = 0;
-        let buffers = desc_chain
-            .writable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into writing more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len() as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
+        let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
 
-                let region = mem
-                    .find_region(desc.addr())
-                    .ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr()
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len() as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a, B>>>>()?;
+        for desc in desc_chain.writable() {
+            // Verify that summing the descriptor sizes does not overflow.
+            // This can happen if a driver tricks a device into writing more data than
+            // fits in a `usize`.
+            total_len = total_len
+                .checked_add(desc.len() as usize)
+                .ok_or(Error::DescriptorChainOverflow)?;
+
+            mem.try_access_perm(
+                desc.len() as usize,
+                desc.addr(),
+                Permissions::Write,
+                |_offset, length, in_region_addr, region| {
+                    let slice = region.get_slice(in_region_addr, length)?;
+                    buffers.push_back(slice);
+                    Ok(length)
+                },
+            )
+            .map_err(Error::GuestMemoryError)?;
+        }
 
         Ok(Writer {
             buffer: DescriptorChainConsumer {

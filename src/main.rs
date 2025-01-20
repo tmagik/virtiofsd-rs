@@ -20,7 +20,7 @@ use clap::{CommandFactory, Parser};
 use vhost::vhost_user::Error::Disconnected;
 use vhost::vhost_user::Listener;
 use vhost_user_backend::Error::HandleRequest;
-use vhost_user_backend::VhostUserDaemon;
+use vhost_user_backend::{VhostUserDaemon, VhostUserIommu};
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
 use virtiofsd::passthrough::read_only::PassthroughFsRo;
 use virtiofsd::passthrough::{
@@ -858,10 +858,13 @@ fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static
     thread_pool_size: usize,
     tag: Option<String>,
 ) {
+    let iommu = Arc::new(VhostUserIommu::new(None));
+
     let fs_backend = Arc::new(
         VhostUserFsBackendBuilder::default()
             .set_thread_pool_size(thread_pool_size)
             .set_tag(tag)
+            .set_iommu(Arc::clone(&iommu))
             .build(fs)
             .unwrap_or_else(|error| {
                 error!("Error creating vhost-user backend: {}", error);
@@ -869,10 +872,14 @@ fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static
             }),
     );
 
+    let mut mem = GuestMemoryMmap::new();
+    mem.set_iommu(Some(iommu));
+    mem.set_iommu_enabled(false);
+
     let mut daemon = VhostUserDaemon::new(
         String::from("virtiofsd-backend"),
         fs_backend,
-        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+        GuestMemoryAtomic::new(mem),
     )
     .unwrap();
 

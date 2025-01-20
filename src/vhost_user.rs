@@ -16,14 +16,15 @@ use log::*;
 use vhost::vhost_user::message::*;
 use vhost::vhost_user::Backend;
 use vhost_user_backend::bitmap::BitmapMmapRegion;
-use vhost_user_backend::{VhostUserBackend, VringMutex, VringState, VringT};
+use vhost_user_backend::{VhostUserBackend, VhostUserIommu, VringMutex, VringState, VringT};
 use virtio_bindings::bindings::virtio_config::*;
 use virtio_bindings::bindings::virtio_ring::{
     VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC,
 };
 use virtio_queue::{DescriptorChain, QueueOwnedT};
 use vm_memory::{
-    ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap, Le32,
+    ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap,
+    Le32,
 };
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
@@ -393,6 +394,7 @@ struct PremigrationThread {
 pub struct VhostUserFsBackendBuilder {
     thread_pool_size: usize,
     tag: Option<String>,
+    iommu: Option<Arc<VhostUserIommu>>,
 }
 
 impl VhostUserFsBackendBuilder {
@@ -412,6 +414,11 @@ impl VhostUserFsBackendBuilder {
         self
     }
 
+    pub fn set_iommu(mut self, iommu: Arc<VhostUserIommu>) -> Self {
+        self.iommu = Some(iommu);
+        self
+    }
+
     /// Build the [`VhostUserFsBackend`] object.
     pub fn build<F>(self, fs: F) -> Result<VhostUserFsBackend<F>>
     where
@@ -423,6 +430,7 @@ impl VhostUserFsBackendBuilder {
             premigration_thread: None.into(),
             migration_thread: None.into(),
             tag: self.tag,
+            iommu: self.iommu,
         })
     }
 }
@@ -432,6 +440,7 @@ pub struct VhostUserFsBackend<F: FileSystem + SerializableFileSystem + Send + Sy
     premigration_thread: Mutex<Option<PremigrationThread>>,
     migration_thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
     tag: Option<String>,
+    iommu: Option<Arc<VhostUserIommu>>,
 }
 
 impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFsBackend<F> {
@@ -462,6 +471,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
         (1 << VIRTIO_F_VERSION_1)
             | (1 << VIRTIO_RING_F_INDIRECT_DESC)
             | (1 << VIRTIO_RING_F_EVENT_IDX)
+            | (1 << VIRTIO_F_IOMMU_PLATFORM)
             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
             | VhostUserVirtioFeatures::LOG_ALL.bits()
     }
@@ -584,6 +594,9 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
     }
 
     fn set_backend_req_fd(&self, vu_req: Backend) {
+        if let Some(iommu) = self.iommu.as_ref() {
+            iommu.set_backend_req_fd(Some(vu_req.clone()));
+        }
         self.thread.write().unwrap().vu_req = Some(vu_req);
     }
 
