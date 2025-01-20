@@ -20,7 +20,7 @@ use clap::{CommandFactory, Parser};
 use vhost::vhost_user::Error::Disconnected;
 use vhost::vhost_user::Listener;
 use vhost_user_backend::Error::HandleRequest;
-use vhost_user_backend::VhostUserDaemon;
+use vhost_user_backend::{VhostUserDaemon, VhostUserIommu};
 use virtiofsd::filesystem::{FileSystem, SerializableFileSystem};
 use virtiofsd::passthrough::read_only::PassthroughFsRo;
 use virtiofsd::passthrough::{
@@ -31,7 +31,7 @@ use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::util::write_pid_file;
 use virtiofsd::vhost_user::{Error, VhostUserFsBackendBuilder, MAX_TAG_LEN};
 use virtiofsd::{limits, oslib, soft_idmap};
-use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
+use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap, IommuMemory};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -869,10 +869,13 @@ fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static
             }),
     );
 
+    let iommu = Arc::new(VhostUserIommu::new());
+    let mem = IommuMemory::new(GuestMemoryMmap::new(), iommu, false);
+
     let mut daemon = VhostUserDaemon::new(
         String::from("virtiofsd-backend"),
         fs_backend,
-        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+        GuestMemoryAtomic::new(mem),
     )
     .unwrap();
 
