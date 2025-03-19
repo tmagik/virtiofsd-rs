@@ -45,5 +45,7 @@ syslog = "6.1"
 lto = true
 
 [patch.crates-io]
+vhost-user-backend = { path = "vhost/vhost-user-backend" }
+vhost = { path = "vhost/vhost" }
 virtio-bindings = { path = "virtio-bindings" }
 virtio-queue = { path = "virtio-queue" }
