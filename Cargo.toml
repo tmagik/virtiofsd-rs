@@ -36,11 +36,18 @@ postcard = { version = "1.0", features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }
 vhost-user-backend = "0.17.0"
 vhost = "0.13.0"
-virtio-bindings = "0.2.1"
-vm-memory = { version = "0.16.0", features = ["backend-mmap", "backend-atomic"] }
+virtio-bindings = "0.2.5"
+vm-memory = { version = "0.16.1", features = ["backend-mmap", "backend-atomic"] }
 virtio-queue = "0.14.0"
 vmm-sys-util = "0.12.1"
 syslog = "6.1"
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+vhost = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu-near-compat" }
+vhost-user-backend = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu-near-compat" }
+vm-memory = { git = "https://gitlab.com/hreitz/vm-memory.git", branch = "iommu" }
+virtio-bindings = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
+virtio-queue = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
