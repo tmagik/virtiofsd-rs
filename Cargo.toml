@@ -44,3 +44,6 @@ syslog = "6.1"
 
 [profile.release]
 lto = true
+
+[patch.crates-io]
+vm-memory = { path = "vm-memory" }
