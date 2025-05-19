@@ -84,16 +84,16 @@ pub fn check_file_offset(
     let mut file = file_offset.file();
     let start = file_offset.start();
 
-    if let Some(end) = start.checked_add(size as u64) {
-        let filesize = file
-            .seek(SeekFrom::End(0))
-            .map_err(MmapRegionError::SeekEnd)?;
-        file.rewind().map_err(MmapRegionError::SeekStart)?;
-        if filesize < end {
-            return Err(MmapRegionError::MappingPastEof);
-        }
-    } else {
-        return Err(MmapRegionError::InvalidOffsetLength);
+    let end = start
+        .checked_add(size as u64)
+        .ok_or(MmapRegionError::InvalidOffsetLength)?;
+
+    let filesize = file
+        .seek(SeekFrom::End(0))
+        .map_err(MmapRegionError::SeekEnd)?;
+    file.rewind().map_err(MmapRegionError::SeekStart)?;
+    if filesize < end {
+        return Err(MmapRegionError::MappingPastEof);
     }
 
     Ok(())
