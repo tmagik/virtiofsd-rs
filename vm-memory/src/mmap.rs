@@ -88,15 +88,13 @@ pub fn check_file_offset(
         .checked_add(size as u64)
         .ok_or(MmapRegionError::InvalidOffsetLength)?;
 
-    let filesize = file
-        .seek(SeekFrom::End(0))
-        .map_err(MmapRegionError::SeekEnd)?;
-    file.rewind().map_err(MmapRegionError::SeekStart)?;
-    if filesize < end {
-        return Err(MmapRegionError::MappingPastEof);
-    }
+    let filesize_result = file.seek(SeekFrom::End(0));
+    let _ = file.rewind();
 
-    Ok(())
+    match filesize_result {
+        Ok(filesize) if filesize < end => Err(MmapRegionError::MappingPastEof),
+        _ => Ok(()),
+    }
 }
 
 /// [`GuestMemoryRegion`](trait.GuestMemoryRegion.html) implementation that mmaps the guest's
