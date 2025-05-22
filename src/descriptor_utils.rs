@@ -11,10 +11,12 @@ use std::ptr::copy_nonoverlapping;
 use std::{cmp, result};
 
 use vhost_user_backend::bitmap::BitmapMmapRegion;
+use vhost_user_backend::VhostUserIommu;
 use virtio_queue::DescriptorChain;
 use vm_memory::bitmap::{Bitmap, BitmapSlice};
 use vm_memory::{
-    ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, VolatileMemoryError, VolatileSlice,
+    ByteValued, GuestMemoryError, GuestMemoryMmap, IoMemory, IommuMemory, Permissions,
+    VolatileMemoryError, VolatileSlice,
 };
 
 use crate::file_traits::FileReadWriteAtVolatile;
@@ -191,12 +193,12 @@ pub struct Reader<'a, B = BitmapMmapRegion> {
 impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
     /// Construct a new Reader wrapper over `desc_chain`.
     pub fn new<M>(
-        mem: &'a GuestMemoryMmap<B>,
+        mem: &'a IommuMemory<GuestMemoryMmap<B>, VhostUserIommu>,
         desc_chain: DescriptorChain<M>,
     ) -> Result<Reader<'a, B>>
     where
         M: Deref,
-        M::Target: GuestMemory + Sized,
+        M::Target: IoMemory + Sized,
     {
         let mut total_len: usize = 0;
         let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
@@ -209,7 +211,9 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
                 .checked_add(desc.len() as usize)
                 .ok_or(Error::DescriptorChainOverflow)?;
 
-            let slices = mem.get_slices(desc.addr(), desc.len() as usize);
+            let slices = mem
+                .get_slices(desc.addr(), desc.len() as usize, Permissions::Read)
+                .map_err(Error::GuestMemoryError)?;
             for slice in slices {
                 buffers.push_back(slice.map_err(Error::GuestMemoryError)?);
             }
@@ -315,12 +319,12 @@ pub struct Writer<'a, B = BitmapMmapRegion> {
 impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
     /// Construct a new Writer wrapper over `desc_chain`.
     pub fn new<M>(
-        mem: &'a GuestMemoryMmap<B>,
+        mem: &'a IommuMemory<GuestMemoryMmap<B>, VhostUserIommu>,
         desc_chain: DescriptorChain<M>,
     ) -> Result<Writer<'a, B>>
     where
         M: Deref,
-        M::Target: GuestMemory + Sized,
+        M::Target: IoMemory + Sized,
     {
         let mut total_len: usize = 0;
         let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
@@ -333,7 +337,9 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
                 .checked_add(desc.len() as usize)
                 .ok_or(Error::DescriptorChainOverflow)?;
 
-            let slices = mem.get_slices(desc.addr(), desc.len() as usize);
+            let slices = mem
+                .get_slices(desc.addr(), desc.len() as usize, Permissions::Write)
+                .map_err(Error::GuestMemoryError)?;
             for slice in slices {
                 buffers.push_back(slice.map_err(Error::GuestMemoryError)?);
             }
@@ -520,10 +526,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -561,10 +572,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -602,10 +618,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Writable, 8)],
@@ -627,10 +648,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Readable, 8)],
@@ -652,10 +678,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -700,13 +731,18 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let secret: Le32 = 0x1234_5678.into();
 
         // Create a descriptor chain with memory regions that are properly separated.
         let chain_writer = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Writable, 1), (Writable, 1), (Writable, 1), (Writable, 1)],
@@ -720,7 +756,7 @@ mod tests {
 
         // Now create new descriptor chain pointing to the same memory and try to read it.
         let chain_reader = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Readable, 1), (Readable, 1), (Readable, 1), (Readable, 1)],
@@ -739,10 +775,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Readable, 256), (Readable, 256)],
@@ -768,10 +809,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -797,10 +843,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -826,10 +877,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -855,10 +911,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -884,10 +945,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![
@@ -913,10 +979,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Readable, 16), (Readable, 16), (Readable, 16)],
@@ -937,10 +1008,15 @@ mod tests {
         use DescriptorType::*;
 
         let memory_start_addr = GuestAddress(0x0);
-        let memory = GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap();
+        let memory = IommuMemory::new(
+            GuestMemoryMmap::from_ranges(&[(memory_start_addr, 0x10000)]).unwrap(),
+            Default::default(),
+            false,
+            (),
+        );
 
         let chain = create_descriptor_chain(
-            &memory,
+            memory.physical_memory().unwrap(),
             GuestAddress(0x0),
             GuestAddress(0x100),
             vec![(Writable, 16), (Writable, 16), (Writable, 16)],
