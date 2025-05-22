@@ -446,6 +446,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserBa
     for VhostUserFsBackend<F>
 {
     type Bitmap = BitmapMmapRegion;
+    type Memory = LoggedMemory;
     type Vring = VringMutex<LoggedMemoryAtomic>;
 
     fn num_queues(&self) -> usize {

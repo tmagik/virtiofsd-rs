@@ -34,10 +34,10 @@ libseccomp-sys = { version = "0.2", optional = true }
 clap = { version = "4", features = ["derive"] }
 postcard = { version = "1.0", features = ["use-std"] }
 serde = { version = "1.0", features = ["derive"] }
-vhost-user-backend = "0.17.0"
+vhost-user-backend = { version = "0.17.0", features = ["iommu"] }
 vhost = "0.13.0"
 virtio-bindings = "0.2.5"
-vm-memory = { version = "0.16.1", features = ["backend-mmap", "backend-atomic"] }
+vm-memory = { version = "0.16.1", features = ["backend-mmap", "backend-atomic", "iommu"] }
 virtio-queue = "0.14.0"
 vmm-sys-util = "0.12.1"
 syslog = "6.1"
