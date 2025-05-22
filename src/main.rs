@@ -31,7 +31,7 @@ use virtiofsd::seccomp::{enable_seccomp, SeccompAction};
 use virtiofsd::util::write_pid_file;
 use virtiofsd::vhost_user::{Error, VhostUserFsBackendBuilder, MAX_TAG_LEN};
 use virtiofsd::{limits, oslib, soft_idmap};
-use vm_memory::{GuestMemoryAtomic, GuestMemoryMmap};
+use vm_memory::GuestMemoryAtomic;
 
 /// Maximum number of memory areas (slots) supported by the vhost-user-backend crate.
 ///
@@ -898,7 +898,7 @@ fn run_generic_fs<F: FileSystem + SerializableFileSystem + Send + Sync + 'static
     let mut daemon = VhostUserDaemon::new(
         String::from("virtiofsd-backend"),
         fs_backend,
-        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+        GuestMemoryAtomic::new(Default::default()),
     )
     .unwrap();
 
