@@ -76,10 +76,10 @@ pages:
   script:
     - mkdir -p public
     - mv target/doc public/doc
-    - echo '/virtiofsd /virtiofsd/doc/virtiofsd/index.html 302' >> public/_redirects
+    - echo '/virtiofsd-rs /virtiofsd-rs/doc/virtiofsd/index.html 302' >> public/_redirects
     - echo '/ /doc/virtiofsd/index.html 302' >> public/_redirects
   artifacts:
     paths:
       - public
   only:
-    - main@virtio-fs/virtiofsd
+    - main@hreitz/virtiofsd-rs
