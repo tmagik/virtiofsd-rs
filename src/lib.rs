@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
+//! Test comment with invalid reference: The function that holds it all together is [`Foo::bar()`]!
+
 #[macro_use]
 extern crate log;
 
