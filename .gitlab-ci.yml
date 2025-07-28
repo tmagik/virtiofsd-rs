@@ -76,4 +76,4 @@ pages:
     paths:
       - public
   only:
-    - main@virtio-fs/virtiofsd
+    - main@hreitz/virtiofsd-rs
