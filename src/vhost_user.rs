@@ -241,10 +241,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
         Ok(used_any)
     }
 
-    fn process_queue_serial(
-        &self,
-        vring_state: &mut VringState<LoggedMemoryAtomic>,
-    ) -> Result<bool> {
+    fn process_queue_serial(&self, vring: VringMutex<LoggedMemoryAtomic>) -> Result<bool> {
         let mut used_any = false;
         let mem = match &self.mem {
             Some(m) => m.memory(),
@@ -252,7 +249,8 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
         };
         let mut vu_req = self.vu_req.clone();
 
-        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<LoggedMemory>>> = vring_state
+        let avail_chains: Vec<DescriptorChain<GuestMemoryLoadGuard<LoggedMemory>>> = vring
+            .get_mut()
             .get_queue_mut()
             .iter(mem.clone())
             .map_err(|_| Error::IterateQueue)?
@@ -276,7 +274,7 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
                 .map_err(Error::ProcessQueue)
                 .unwrap();
 
-            Self::return_descriptor(vring_state, head_index, self.event_idx, len);
+            Self::return_descriptor(&mut vring.get_mut(), head_index, self.event_idx, len);
         }
 
         Ok(used_any)
@@ -327,14 +325,14 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
         device_event: u16,
         vrings: &[VringMutex<LoggedMemoryAtomic>],
     ) -> io::Result<()> {
-        let mut vring_state = match device_event {
+        let idx = match device_event {
             HIPRIO_QUEUE_EVENT => {
                 debug!("HIPRIO_QUEUE_EVENT");
-                vrings[0].get_mut()
+                0
             }
             REQ_QUEUE_EVENT => {
                 debug!("QUEUE_EVENT");
-                vrings[1].get_mut()
+                1
             }
             _ => return Err(Error::HandleEventUnknownEvent.into()),
         };
@@ -345,18 +343,18 @@ impl<F: FileSystem + SerializableFileSystem + Send + Sync + 'static> VhostUserFs
             // calling process_queue() until it stops finding new
             // requests on the queue.
             loop {
-                vring_state.disable_notification().unwrap();
+                vrings[idx].disable_notification().unwrap();
                 // we can't recover from an error here, so let's hope it's transient
-                if let Err(e) = self.process_queue_serial(&mut vring_state) {
+                if let Err(e) = self.process_queue_serial(vrings[idx].clone()) {
                     error!("processing the vring: {e}");
                 }
-                if !vring_state.enable_notification().unwrap() {
+                if !vrings[idx].enable_notification().unwrap() {
                     break;
                 }
             }
         } else {
             // Without EVENT_IDX, a single call is enough.
-            self.process_queue_serial(&mut vring_state)?;
+            self.process_queue_serial(vrings[idx].clone())?;
         }
 
         Ok(())
