@@ -46,9 +46,9 @@ syslog = "6.1"
 lto = true
 
 [patch.crates-io]
-vhost = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu" }
-vhost-user-backend = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu" }
+vhost = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu-renamed" }
+vhost-user-backend = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu-renamed" }
 #vm-memory = { git = "https://github.com/rust-vmm/vm-memory", rev = "refs/pull/327/head" }
-vm-memory = { git = "https://gitlab.com/hreitz/vm-memory.git", branch = "iommu" }
-virtio-bindings = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
-virtio-queue = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
+vm-memory = { git = "https://gitlab.com/hreitz/vm-memory.git", branch = "iommu-renamed" }
+virtio-bindings = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu-renamed" }
+virtio-queue = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu-renamed" }

@@ -15,7 +15,7 @@ use vhost_user_backend::VhostUserIommu;
 use virtio_queue::DescriptorChain;
 use vm_memory::bitmap::{Bitmap, BitmapSlice};
 use vm_memory::{
-    ByteValued, GuestMemoryError, GuestMemoryMmap, IoMemory, IommuMemory, Permissions,
+    ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, IommuMemory, Permissions,
     VolatileMemoryError, VolatileSlice,
 };
 
@@ -198,7 +198,7 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
     ) -> Result<Reader<'a, B>>
     where
         M: Deref,
-        M::Target: IoMemory + Sized,
+        M::Target: GuestMemory + Sized,
     {
         let mut total_len: usize = 0;
         let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
@@ -324,7 +324,7 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
     ) -> Result<Writer<'a, B>>
     where
         M: Deref,
-        M::Target: IoMemory + Sized,
+        M::Target: GuestMemory + Sized,
     {
         let mut total_len: usize = 0;
         let mut buffers: VecDeque<VolatileSlice<'a, B>> = VecDeque::new();
