@@ -824,7 +824,6 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vhost"
 version = "0.15.0"
-source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#e6c6cb1d76be8bf379878271e0eb3afa302c9e1e"
 dependencies = [
  "bitflags 2.4.1",
  "libc",
@@ -836,7 +835,6 @@ dependencies = [
 [[package]]
 name = "vhost-user-backend"
 version = "0.21.0"
-source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#e6c6cb1d76be8bf379878271e0eb3afa302c9e1e"
 dependencies = [
  "libc",
  "log",
@@ -850,12 +848,10 @@ dependencies = [
 [[package]]
 name = "virtio-bindings"
 version = "0.2.6"
-source = "git+https://gitlab.com/hreitz/vm-virtio.git?branch=iommu#052a93c0020dd4a4626d65c62a197fdac3a7b2f1"
 
 [[package]]
 name = "virtio-queue"
 version = "0.17.0"
-source = "git+https://gitlab.com/hreitz/vm-virtio.git?branch=iommu#052a93c0020dd4a4626d65c62a197fdac3a7b2f1"
 dependencies = [
  "libc",
  "log",

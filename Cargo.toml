@@ -46,7 +46,7 @@ syslog = "6.1"
 lto = true
 
 [patch.crates-io]
-vhost = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu" }
-vhost-user-backend = { git = "https://gitlab.com/hreitz/vhost.git", branch = "iommu" }
-virtio-bindings = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
-virtio-queue = { git = "https://gitlab.com/hreitz/vm-virtio.git", branch = "iommu" }
+vhost = { path = "../virtiofs-iommu/vhost/vhost" }
+vhost-user-backend = { path = "../virtiofs-iommu/vhost/vhost-user-backend" }
+virtio-bindings = { path = "../virtiofs-iommu/vm-virtio/virtio-bindings" }
+virtio-queue = { path = "../virtiofs-iommu/vm-virtio/virtio-queue" }
