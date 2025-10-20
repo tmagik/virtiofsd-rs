@@ -933,7 +933,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vhost"
 version = "0.13.0"
-source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#76feac28483b907db75d27f0a6c820e44edfb657"
+source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu-debug#223e420b45d1aff40367eaf95567cc74fd42cb6f"
 dependencies = [
  "bitflags 2.4.1",
  "libc",
@@ -945,7 +945,7 @@ dependencies = [
 [[package]]
 name = "vhost-user-backend"
 version = "0.17.0"
-source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#76feac28483b907db75d27f0a6c820e44edfb657"
+source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu-debug#223e420b45d1aff40367eaf95567cc74fd42cb6f"
 dependencies = [
  "libc",
  "log",
