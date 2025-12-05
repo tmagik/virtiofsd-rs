@@ -14,7 +14,8 @@ use vhost_user_backend::bitmap::BitmapMmapRegion;
 use virtio_queue::DescriptorChain;
 use vm_memory::bitmap::{Bitmap, BitmapSlice};
 use vm_memory::{
-    ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, VolatileMemoryError, VolatileSlice,
+    ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, Permissions, VolatileMemoryError,
+    VolatileSlice,
 };
 
 use crate::file_traits::FileReadWriteAtVolatile;
@@ -209,7 +210,9 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
                 .checked_add(desc.len() as usize)
                 .ok_or(Error::DescriptorChainOverflow)?;
 
-            let slices = mem.get_slices(desc.addr(), desc.len() as usize);
+            let slices = mem
+                .get_slices(desc.addr(), desc.len() as usize, Permissions::Read)
+                .map_err(Error::GuestMemoryError)?;
             for slice in slices {
                 buffers.push_back(slice.map_err(Error::GuestMemoryError)?);
             }
@@ -333,7 +336,9 @@ impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
                 .checked_add(desc.len() as usize)
                 .ok_or(Error::DescriptorChainOverflow)?;
 
-            let slices = mem.get_slices(desc.addr(), desc.len() as usize);
+            let slices = mem
+                .get_slices(desc.addr(), desc.len() as usize, Permissions::Write)
+                .map_err(Error::GuestMemoryError)?;
             for slice in slices {
                 buffers.push_back(slice.map_err(Error::GuestMemoryError)?);
             }

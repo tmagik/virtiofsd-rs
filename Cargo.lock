@@ -818,8 +818,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vhost"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c76d90ce3c6b37d610a5304c9a445cfff580cf8b4b9fd02fb256aaf68552c28a"
+source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#e6c6cb1d76be8bf379878271e0eb3afa302c9e1e"
 dependencies = [
  "bitflags 2.4.1",
  "libc",
@@ -831,8 +830,7 @@ dependencies = [
 [[package]]
 name = "vhost-user-backend"
 version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "783587813a59c42c36519a6e12bb31eb2d7fa517377428252ba4cc2312584243"
+source = "git+https://gitlab.com/hreitz/vhost.git?branch=iommu#e6c6cb1d76be8bf379878271e0eb3afa302c9e1e"
 dependencies = [
  "libc",
  "log",
@@ -846,14 +844,12 @@ dependencies = [
 [[package]]
 name = "virtio-bindings"
 version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "804f498a26d5a63be7bbb8bdcd3869c3f286c4c4a17108905276454da0caf8cb"
+source = "git+https://gitlab.com/hreitz/vm-virtio.git?branch=iommu#052a93c0020dd4a4626d65c62a197fdac3a7b2f1"
 
 [[package]]
 name = "virtio-queue"
 version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e358084f32ed165fddb41d98ff1b7ff3c08b9611d8d6114a1b422e2e85688baf"
+source = "git+https://gitlab.com/hreitz/vm-virtio.git?branch=iommu#052a93c0020dd4a4626d65c62a197fdac3a7b2f1"
 dependencies = [
  "libc",
  "log",
@@ -888,9 +884,9 @@ dependencies = [
 
 [[package]]
 name = "vm-memory"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f39348a049689cabd3377cdd9182bf526ec76a6f823b79903896452e9d7a7380"
+checksum = "9b55e753c7725603745cb32b2287ef7ef3da05c03c7702cda3fa8abe25ae0465"
 dependencies = [
  "arc-swap",
  "bitflags 2.4.1",
